@@ -12,16 +12,17 @@ using System.Threading.Channels;
 
 Regex regAddressPort = new Regex("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+\\:[0-9]+");
 Regex regAddress = new Regex("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+");
-LogicAnalyzerDriver? driver = null;
+AnalyzerDriverBase? driver = null;
 
 TaskCompletionSource<CaptureEventArgs> captureCompletedTask;
 
 Console.CancelKeyPress += Console_CancelKeyPress;
 
-return await Parser.Default.ParseArguments<CLCaptureOptions, CLNetworkOptions>(args)
+return await Parser.Default.ParseArguments<CLCaptureOptions, CLNetworkOptions, CLStreamOptions>(args)
         .MapResult(
             async (CLCaptureOptions opts) => await Capture(opts),
             async (CLNetworkOptions opts) => Configure(opts),
+            async (CLStreamOptions opts) => await StreamCommand.Run(opts, d => driver = d),
             errs => Task.FromResult(-1)
             );
 
@@ -387,6 +388,10 @@ void CaptureFinished(CaptureEventArgs e)
 
 void Console_CancelKeyPress(object? sender, ConsoleCancelEventArgs e)
 {
+    //The stream verb handles Ctrl+C itself (stops the stream and saves the data)
+    if (driver != null && driver.IsStreaming)
+        return;
+
     if (driver != null)
     {
         try
