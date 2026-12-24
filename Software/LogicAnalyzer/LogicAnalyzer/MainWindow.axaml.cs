@@ -463,6 +463,10 @@ namespace LogicAnalyzer
 
         private void MainWindow_KeyDown(object? sender, Avalonia.Input.KeyEventArgs e)
         {
+            //The stream view handles its own keys
+            if (pnlStream.IsVisible)
+                return;
+
             if (e.KeyModifiers == Avalonia.Input.KeyModifiers.Control)
             {
                 switch (e.Key)
@@ -608,6 +612,7 @@ namespace LogicAnalyzer
 
             if(await dlg.ShowDialog<bool>(this))
             {
+                LeaveStreamingUI();
                 var stn = dlg.SelectedSettings;
                 var channels = stn.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
                 var names = stn.CaptureChannels.Select(c => c.ChannelName).ToArray();
@@ -999,6 +1004,10 @@ namespace LogicAnalyzer
         {
             Dispatcher.UIThread.InvokeAsync(async () =>
             {
+                //A normal capture replaces the stream view (the last stream stays reachable: "Back to stream")
+                if (!IsStreamRunning)
+                    LeaveStreamingUI();
+
                 clearRegions();
 
                 if (!e.Success)
@@ -1507,6 +1516,7 @@ namespace LogicAnalyzer
                     if (ex == null)
                         return;
 
+                    LeaveStreamingUI();
                     session = ex.Settings;
 
                     if (ex.Samples != null)

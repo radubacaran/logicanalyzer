@@ -70,7 +70,6 @@ namespace UITests
 
             var window = new MainWindow { Width = 1280, Height = 800 };
             window.Show();
-            window.ShowStreamResultDialog = false;
             Dispatcher.UIThread.RunJobs();
 
             //Select the emulator port and connect, like a user would
@@ -89,7 +88,7 @@ namespace UITests
 
             var pnlStream = Control<Grid>(window, "pnlStream");
             var grdContent = Control<Grid>(window, "grdContent");
-            var streamView = Control<StreamLiveView>(window, "streamView");
+            var streamView = Control<StreamView>(window, "streamView");
             Assert.True(pnlStream.IsVisible);
             Assert.False(grdContent.IsVisible);
             Assert.Equal("Stop stream", btnStream.Content);
@@ -105,11 +104,15 @@ namespace UITests
             Assert.True(streamView.Bounds.Width > 100);
             SaveScreenshot(window, "streaming");
 
-            //Different time windows render fine too
-            foreach (var w in new[] { 0.001, 0.1, 10.0 })
+            //Follow mode: the right edge is "now"; different zoom levels render fine and keep following
+            Assert.True(streamView.Follow);
+            Assert.InRange(streamView.VisibleSamples / store.SampleRate, 1.9, 2.1); //default 2 s window
+            foreach (var f in new[] { 0.0005, 100.0, 0.05 })
             {
-                streamView.WindowSeconds = w;
+                streamView.ZoomAt(StreamView.LabelWidth + 100, f);
                 await Pump(window, 0.1);
+                Assert.True(streamView.Follow);
+                Assert.InRange(streamView.ViewEnd, store.SampleCount - store.SampleRate * 0.3, store.SampleCount + store.SampleRate * 0.3);
             }
 
             bool finished = false;
@@ -122,7 +125,19 @@ namespace UITests
             Assert.True(store.IsCompleted);
             Assert.Equal(StreamEndReason.HostStop, store.EndReason);
             Assert.Equal("Stream", btnStream.Content);
-            Assert.True(grdContent.IsVisible);
+
+            //Saleae-like: the stream view stays, in navigation mode, zoomed to fit the whole stream
+            await Pump(window, 0.2);
+            Assert.True(pnlStream.IsVisible);
+            Assert.False(grdContent.IsVisible);
+            Assert.False(streamView.Follow);
+            Assert.Equal(0, streamView.ViewStart);
+            Assert.InRange(streamView.VisibleSamples, store.SampleCount * 0.999, store.SampleCount * 1.001);
+            Assert.Contains("Stopped", Control<TextBlock>(window, "lblStreamState").Text);
+            Assert.Contains($"{store.SampleCount:n0} samples", Control<TextBlock>(window, "lblStreamSamples").Text);
+            Assert.Contains("1,000,000.000 Hz", Control<TextBlock>(window, "lblStreamRate").Text);
+            Assert.True(Control<Button>(window, "btnStreamAnalyze").IsEnabled);
+            SaveScreenshot(window, "stopped_fit");
 
             //Load a window into the regular viewer
             await window.LoadStreamWindow(store, 1000, 200_000);
@@ -141,7 +156,18 @@ namespace UITests
 
             var sampleViewer = Control<SampleViewer>(window, "sampleViewer");
             Assert.True(sampleViewer.VisibleSamples > 0);
+            Assert.True(grdContent.IsVisible);
+            Assert.False(pnlStream.IsVisible);
             SaveScreenshot(window, "loaded");
+
+            //Back to the stream view
+            var btnBack = Control<Button>(window, "btnBackToStream");
+            Assert.True(btnBack.IsVisible);
+            btnBack.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await Pump(window, 0.1);
+            Assert.True(pnlStream.IsVisible);
+            Assert.False(grdContent.IsVisible);
+            Assert.Same(store, streamView.Store);
 
             //A second stream (with simulated overflow) shows the banner and still yields valid data
             var emuDriver = (StreamEmulatorDriver)typeof(MainWindow).GetField("driver", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
@@ -172,11 +198,14 @@ namespace UITests
             Assert.Contains("records/s", Control<TextBlock>(window, "lblStreamRate").Text);
             Assert.Contains("records", Control<TextBlock>(window, "lblStreamSamples").Text);
             Assert.True(store3.GetLiveSampleCount() >= store3.SampleCount);
-            streamView.WindowSeconds = 0.0001; //zoomed in: individual runs
+            streamView.ZoomAt(StreamView.LabelWidth, 1e-9); //zoomed in to the limit: individual runs, still following
             await Pump(window, 0.1);
+            Assert.True(streamView.LastFrameExact);
+            Assert.True(streamView.Follow);
             SaveScreenshot(window, "rle_streaming");
-            streamView.WindowSeconds = 2;
+            streamView.ZoomAt(StreamView.LabelWidth, 1e9);
             await Pump(window, 0.1);
+            Assert.False(streamView.LastFrameExact);
 
             btnStream.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await PumpUntil(window, () => finished, 10);
@@ -303,13 +332,12 @@ namespace UITests
         }
 
         [AvaloniaFact]
-        public async Task ResultDialog_LoadButton_ShowsSignalsInViewer()
+        public async Task Stop_KeepsStreamView_AnalyzeVisibleRange_ShowsSignalsInViewer()
         {
             Environment.SetEnvironmentVariable("LOGICANALYZER_EMULATOR", "1");
 
             var window = new MainWindow { Width = 1280, Height = 800 };
             window.Show();
-            window.ShowStreamResultDialog = true;
             Dispatcher.UIThread.RunJobs();
 
             var ddPorts = Control<ComboBox>(window, "ddPorts");
@@ -320,43 +348,63 @@ namespace UITests
             await PumpUntil(window, () => btnStream.IsEnabled, 10);
 
             Assert.Equal(StreamError.None, await window.StartStreaming(new StreamSession { ChannelCount = 1, Frequency = 3_000_000, Source = StreamSource.Sparse, Mode = StreamMode.Rle }));
+            Assert.False(Control<Button>(window, "btnStreamAnalyze").IsEnabled); //only after the stop
             await Pump(window, 1.0);
 
-            //Stop like the user: the result dialog opens, then press "Load"
+            //Stop like the user: no dialog, the panel stays in navigation mode
+            bool finished = false;
+            window.StreamFinished += (s, e) => finished = true;
             btnStream.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            StreamResultDialog? dlg = null;
-            await PumpUntil(window, () => (dlg = window.OwnedWindows.OfType<StreamResultDialog>().FirstOrDefault()) != null, 10);
-            SaveScreenshot(dlg!, "result_dialog");
-            Control<Button>(dlg!, "btnLoad").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await PumpUntil(window, () => !window.OwnedWindows.Any(), 10);
-            await Pump(window, 0.5);
-            SaveScreenshot(window, "dialog_loaded");
+            await PumpUntil(window, () => finished, 10);
+            await Pump(window, 0.2);
+            Assert.Empty(window.OwnedWindows);
+            var view = Control<StreamView>(window, "streamView");
+            var store = window.CurrentStreamStore!;
+            Assert.True(Control<Grid>(window, "pnlStream").IsVisible);
+            Assert.InRange(view.VisibleSamples, store.SampleCount * 0.999, store.SampleCount * 1.001);
+            Assert.Contains("Signal changes from", Control<TextBlock>(window, "lblStreamSettings").Text);
+
+            //Zoom to 200k samples, analyze them
+            view.ShowRange(1000, 201_000);
+            await Pump(window, 0.1);
+            Control<Button>(window, "btnStreamAnalyze").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await PumpUntil(window, () => Control<Grid>(window, "grdContent").IsVisible, 10);
+            await Pump(window, 0.3);
+            SaveScreenshot(window, "analyzed");
 
             var session = (CaptureSession)typeof(MainWindow).GetField("session", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
-            Assert.True(session.TotalSamples > 100_000, $"loaded {session.TotalSamples}");
-            var ch = session.CaptureChannels[0].Samples!;
-            Assert.Contains((byte)1, ch);
-            Assert.Contains((byte)0, ch);
+            var (first, count) = view.GetVisibleRange();
+            Assert.InRange(first, 999, 1001);
+            Assert.Equal(count, session.TotalSamples);
+            Assert.Equal(store.GetChannelSamples(0, first, (int)count), session.CaptureChannels[0].Samples);
 
-            //The viewer shows the start of the loaded window with samples visible
             var viewer = Control<SampleViewer>(window, "sampleViewer");
             Assert.True(viewer.VisibleSamples > 0, $"visible {viewer.VisibleSamples}");
-            Assert.True(Control<Grid>(window, "grdContent").IsVisible);
+            Assert.False(Control<Grid>(window, "pnlStream").IsVisible);
+
+            //File > Last stream returns to the stream view, at the same place
+            var mnu = Control<MenuItem>(window, "mnuStreamResult");
+            Assert.True(mnu.IsEnabled);
+            mnu.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            await Pump(window, 0.1);
+            Assert.True(Control<Grid>(window, "pnlStream").IsVisible);
+            Assert.InRange(view.ViewStart, 999, 1001);
+            window.Close();
         }
 
         /// <summary>Opt-in hardware test: set LA_REAL_PORT=/dev/ttyACMx (a real device with streaming firmware).</summary>
         [AvaloniaFact]
-        public async Task RealDevice_ResultDialog_LoadButton()
+        public async Task RealDevice_StreamView_AnalyzeVisibleRange()
         {
             var port = Environment.GetEnvironmentVariable("LA_REAL_PORT");
             if (string.IsNullOrEmpty(port))
                 return;
             var srcName = Environment.GetEnvironmentVariable("LA_REAL_SOURCE") ?? "Sparse";
             var src = Enum.Parse<StreamSource>(srcName);
+            var seconds = double.TryParse(Environment.GetEnvironmentVariable("LA_REAL_SECONDS"), out var sec) ? sec : 2.0;
 
             var window = new MainWindow { Width = 1280, Height = 800 };
             window.Show();
-            window.ShowStreamResultDialog = true;
             Dispatcher.UIThread.RunJobs();
 
             var ddPorts = Control<ComboBox>(window, "ddPorts");
@@ -367,58 +415,70 @@ namespace UITests
             await PumpUntil(window, () => btnStream.IsEnabled, 15);
 
             var sess = src == StreamSource.Pins
-                ? new StreamSession { FirstChannel = 0, ChannelCount = 8, Frequency = 1_000_000, Source = src, Mode = StreamMode.Rle }
+                ? new StreamSession { FirstChannel = 0, ChannelCount = 16, Frequency = 2_000_000, Source = src, Mode = StreamMode.Rle }
                 : new StreamSession { ChannelCount = 1, Frequency = 5_000_000, Source = src, Mode = StreamMode.Rle };
             Assert.Equal(StreamError.None, await window.StartStreaming(sess));
-            await Pump(window, 2.0);
+            await Pump(window, seconds);
             SaveScreenshot(window, "real_streaming");
 
+            bool finished = false;
+            window.StreamFinished += (s, e) => finished = true;
             btnStream.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            StreamResultDialog? dlg = null;
-            await PumpUntil(window, () => (dlg = window.OwnedWindows.OfType<StreamResultDialog>().FirstOrDefault()) != null, 15);
-            SaveScreenshot(dlg!, "real_result_dialog");
-            Control<Button>(dlg!, "btnLoad").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await PumpUntil(window, () => !window.OwnedWindows.Any(), 15);
+            await PumpUntil(window, () => finished, 15);
             await Pump(window, 0.5);
-            SaveScreenshot(window, "real_loaded");
+            SaveScreenshot(window, "real_stopped_fit");
 
+            var view = Control<StreamView>(window, "streamView");
+            var store = window.CurrentStreamStore!;
+            Console.WriteLine($"REAL: {store.SampleCount} samples, {store.RecordCount} records; {Control<TextBlock>(window, "lblStreamSettings").Text}");
+            if (view.GoToEdge(true, true))
+            {
+                await Pump(window, 0.3);
+                SaveScreenshot(window, "real_first_edge");
+                Console.WriteLine($"REAL: first edge at {view.NavigationPosition}");
+            }
+
+            Assert.True(await window.AnalyzeVisibleRange(true));
+            await Pump(window, 0.5);
+            SaveScreenshot(window, "real_analyzed");
             var session = (CaptureSession)typeof(MainWindow).GetField("session", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
             Console.WriteLine($"REAL: loaded {session.TotalSamples} samples, {session.CaptureChannels.Length} channels, freq {session.Frequency}");
-            foreach (var c in session.CaptureChannels)
-                Console.WriteLine($"REAL: ch{c.ChannelNumber} ones={c.Samples!.Count(x => x != 0)}");
             Control<Button>(window, "btnOpenClose").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         }
 
         [AvaloniaFact]
-        public void ResultDialog_DefaultWindow_StartsAtActivity()
+        public async Task Summary_ReportsActivitySpan_OrConstantChannels()
         {
-            //100M samples at 20 MHz: idle, a burst of edges around sample 30M, then idle until the end
+            //100M samples at 20 MHz: idle, a burst of edges at sample 30M, then idle until the end
             var store = new RleCaptureStore(new StreamSession { ChannelCount = 8, Frequency = 20_000_000, Mode = StreamMode.Rle });
             store.OnRate(new StreamRate(200_000_000, 10));
             var runs = new List<StreamRun> { new StreamRun(0, 30_000_000) };
             for (int i = 0; i < 1000; i++)
                 runs.Add(new StreamRun((i & 1) == 0 ? 5u : 0u, 100));
-            runs.Add(new StreamRun(0, 100_000_000 - 30_000_000 - 100_000 + 1));
-            runs[0] = new StreamRun(0, 30_000_001); //first run carries the virtual sample
+            runs.Add(new StreamRun(0, 100_000_000 - 30_000_000 - 100_000));
             store.OnRuns(runs.ToArray(), 0);
             store.OnCompleted(StreamEndReason.HostStop, store.SampleCount, null);
 
-            var dlg = new StreamResultDialog();
-            dlg.Initialize(store);
-            var start = (double)dlg.FindControl<NumericUpDown>("nudStart")!.Value!;
-            Assert.InRange(start * 20_000_000, 29_000_000, 30_000_000);
-            Assert.Contains("Signal changes between", dlg.FindControl<TextBlock>("lblWindow")!.Text);
+            var window = new MainWindow { Width = 1280, Height = 800 };
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.ShowFinishedStream(store);
+            var settings = Control<TextBlock>(window, "lblStreamSettings");
+            await PumpUntil(window, () => !string.IsNullOrEmpty(settings.Text), 5);
+            Assert.Equal("Signal changes from 1.500 s to 1.504995 s", settings.Text);
+            Assert.Contains("100,000,000 samples", Control<TextBlock>(window, "lblStreamSamples").Text);
+            Assert.Equal("5.000 s", Control<TextBlock>(window, "lblStreamElapsed").Text);
 
-            //Constant stream: start at 0 and say so
+            //Constant stream: say which channels sit high, so a pin tied high is not mistaken for "nothing connected"
             var flat = new RleCaptureStore(new StreamSession { ChannelCount = 8, Frequency = 1_000_000, Mode = StreamMode.Rle });
             flat.OnRate(new StreamRate(200_000_000, 200));
-            flat.OnRuns(new[] { new StreamRun(0, 5_000_001) }, 0);
+            flat.OnRuns(new[] { new StreamRun(2, 5_000_000) }, 0);
             flat.OnCompleted(StreamEndReason.HostStop, flat.SampleCount, null);
-            var dlg2 = new StreamResultDialog();
-            dlg2.Initialize(flat);
-            Assert.Equal(0m, dlg2.FindControl<NumericUpDown>("nudStart")!.Value);
-            Assert.Contains("(all low)", dlg2.FindControl<TextBlock>("lblWindow")!.Text);
-            store.Dispose(); flat.Dispose();
+            window.ShowFinishedStream(flat);
+            await PumpUntil(window, () => settings.Text?.Contains("constant") == true, 5);
+            Assert.Contains("(high: channel 2; the rest low)", settings.Text);
+            Assert.False(File.Exists(store.FilePath)); //replaced stream released
+            window.Close();
         }
 
         [AvaloniaFact]

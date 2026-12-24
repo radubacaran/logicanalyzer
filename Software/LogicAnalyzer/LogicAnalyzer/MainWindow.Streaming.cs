@@ -2,9 +2,11 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using LogicAnalyzer.Dialogs;
+using LogicAnalyzer.Controls;
 using LogicAnalyzer.Extensions;
 using SharedDriver;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
@@ -13,8 +15,9 @@ using System.Threading.Tasks;
 namespace LogicAnalyzer
 {
     /// <summary>
-    /// Continuous streaming ("Saleae-like") support for the main window: Stream button, live rolling view,
-    /// status/overflow banner, and loading of the result (or a window of it) into the regular viewer.
+    /// Continuous streaming ("Saleae-like") support for the main window: Stream button, the whole-stream view (follow
+    /// mode while streaming, navigation mode after the stop), status/overflow banner, raw save / VCD export, and
+    /// loading of the visible range into the regular viewer.
     /// </summary>
     public partial class MainWindow
     {
@@ -45,13 +48,22 @@ namespace LogicAnalyzer
         /// <summary>The running or last finished stream (used by tests).</summary>
         public IStreamCaptureStore? CurrentStreamStore => streamStore ?? lastStreamStore;
 
-        /// <summary>If false, the result dialog is not shown when a stream ends (automation/tests).</summary>
-        public bool ShowStreamResultDialog { get; set; } = true;
-
         void InitializeStreaming()
         {
             btnStream.Click += btnStream_Click;
             mnuStreamResult.Click += MnuStreamResult_Click;
+            btnBackToStream.Click += (s, e) => ShowStreamView();
+            btnStreamFit.Click += (s, e) => { streamView.ZoomToFit(); streamView.Focus(); };
+            btnStreamZoomIn.Click += (s, e) => { streamView.ZoomIn(); streamView.Focus(); };
+            btnStreamZoomOut.Click += (s, e) => { streamView.ZoomOut(); streamView.Focus(); };
+            btnStreamFollow.Click += (s, e) => { streamView.Follow = true; streamView.Focus(); };
+            btnStreamPrevEdge.Click += (s, e) => { streamView.GoToEdge(false, false); streamView.Focus(); };
+            btnStreamNextEdge.Click += (s, e) => { streamView.GoToEdge(true, false); streamView.Focus(); };
+            btnStreamPrevAny.Click += (s, e) => { streamView.GoToEdge(false, true); streamView.Focus(); };
+            btnStreamNextAny.Click += (s, e) => { streamView.GoToEdge(true, true); streamView.Focus(); };
+            btnStreamAnalyze.Click += async (s, e) => await AnalyzeVisibleRange();
+            btnStreamSaveRaw.Click += async (s, e) => { if (lastStreamStore != null && !IsStreamRunning) await SaveStreamRaw(lastStreamStore); };
+            btnStreamExportVcd.Click += async (s, e) => { if (lastStreamStore != null && !IsStreamRunning) await ExportStreamVcd(lastStreamStore); };
 
             //~30 fps: redraw the live view only, cheap stats update a few times per second
             //(the callback constructor would start the timer right away)
@@ -192,8 +204,11 @@ namespace LogicAnalyzer
             lblStreamSamples.Text = "0 samples";
             lblStreamRate.Text = "";
 
-            streamView.ChannelNames = null;
+            if (streamStore != null)
+                SetStreamViewChannels(streamStore);
             streamView.Store = streamStore;
+            btnBackToStream.IsVisible = false;
+            UpdateStreamButtons();
 
             btnStream.Content = "Stop stream";
             btnStream.IsEnabled = true;
@@ -325,7 +340,6 @@ namespace LogicAnalyzer
                 return;
 
             streamTimer?.Stop();
-            streamView.Refresh();
             UpdateStreamStats(store, streamWatch.Elapsed.TotalSeconds);
             streamWatch.Stop();
 
@@ -334,9 +348,6 @@ namespace LogicAnalyzer
             streamStopping = false;
 
             bool clean = store.EndReason.IsClean() && store.EndError == null;
-            lblStreamState.Text = clean ? "Stopped" : "Stream ended";
-            lblStreamState.Foreground = clean ? Avalonia.Media.Brushes.LightGray : Avalonia.Media.Brushes.OrangeRed;
-
             if (!clean)
                 ShowStreamBanner($"{DescribeEnd(store)}{(store.EndError != null ? " - " + store.EndError : "")}. " +
                     $"The {store.SampleCount:n0} samples received before are valid and contiguous.", store.EndReason != StreamEndReason.Overflow);
@@ -353,10 +364,14 @@ namespace LogicAnalyzer
             mnuStreamResult.IsEnabled = store.SampleCount > 0;
             tmrPower.Change(30000, Timeout.Infinite);
 
-            if (ShowStreamResultDialog && store.SampleCount > 0)
-                await ShowStreamResult(store);
-            else
-                LeaveStreamingUI();
+            //Saleae-like: the stream view stays, in navigation mode, showing the whole recording
+            if (pnlStream.IsVisible)
+            {
+                streamView.EnterNavigation();
+                streamView.Focus();
+            }
+            UpdateStreamButtons();
+            await ShowStreamSummary(store);
 
             StreamFinished?.Invoke(this, EventArgs.Empty);
         }
@@ -369,49 +384,210 @@ namespace LogicAnalyzer
             return store.EndReason.Describe();
         }
 
-        async Task ShowStreamResult(IStreamCaptureStore store)
+        /// <summary>Status line of a finished stream: end reason, duration, samples, records, exact rate, activity span.</summary>
+        async Task ShowStreamSummary(IStreamCaptureStore store)
         {
-            var dlg = new StreamResultDialog();
-            dlg.Initialize(store);
+            bool clean = store.EndReason.IsClean() && store.EndError == null;
+            long total = store.SampleCount;
+            double rate = store.SampleRate;
 
-            if (await dlg.ShowDialog<bool>(this))
-                await LoadStreamWindow(store, dlg.LoadStart, dlg.LoadCount);
-            else
-                LeaveStreamingUI();
+            //Short reason here, the banner has the details
+            string reason = store.EndReason switch
+            {
+                StreamEndReason.HostStop => store.EndError == null ? "Stopped by user" : "Stopped with an error",
+                StreamEndReason.Overflow => "Device overflow",
+                StreamEndReason.DeviceError => "Device error",
+                StreamEndReason.ProtocolError => "Protocol error",
+                StreamEndReason.SequenceError => "Data lost (sequence gap)",
+                StreamEndReason.Disconnected => "Disconnected",
+                StreamEndReason.Timeout => "Stop timeout",
+                StreamEndReason.HostError => "Host error",
+                _ => store.EndReason.ToString()
+            };
+            lblStreamState.Text = "■ " + reason;
+            lblStreamState.Foreground = clean ? Avalonia.Media.Brushes.LightGray : Avalonia.Media.Brushes.OrangeRed;
+            lblStreamElapsed.Text = $"{total / rate:0.000###} s";
+            lblStreamSamples.Text = store.Mode == StreamMode.Rle
+                ? $"{total:n0} samples, {store.RecordCount:n0} records ({store.ByteCount / 1048576.0:0.00} MiB)"
+                : $"{total:n0} samples, {store.RecordCount:n0} words ({store.ByteCount / 1048576.0:0.0} MiB)";
+            lblStreamRate.Text = store.Rate is StreamRate r ? $"{r.Hz:n3} Hz ({r.SysClockHz / 1e6:0.###} MHz / {r.CyclesPerSample})" : $"{store.Frequency:n0} Hz (requested)";
+            lblStreamSettings.Text = "";
+
+            if (total < 2)
+                return;
+
+            //Where the signal changes (indexed edge search: cheap even for long idle streams)
+            string text;
+            try
+            {
+                text = await Task.Run(() =>
+                {
+                    uint all = store.ChannelCount >= 32 ? uint.MaxValue : (1u << store.ChannelCount) - 1;
+                    long first = store.FindNextEdge(0, all);
+                    if (first < 0)
+                    {
+                        int v = store.GetSample(0);
+                        var high = Enumerable.Range(0, store.ChannelCount).Where(k => (v >> k & 1) != 0).Select(k => (store.FirstChannel + k + 1).ToString()).ToList();
+                        return "No signal changes: every channel is constant" + (high.Count > 0 ? $" (high: channel {string.Join(", ", high)}; the rest low)" : " (all low)");
+                    }
+                    long last = store.FindPreviousEdge(total, all);
+                    return $"Signal changes from {first / rate:0.000###} s to {last / rate:0.000###} s";
+                });
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+
+            if (lastStreamStore == store)
+                lblStreamSettings.Text = text;
         }
 
+        /// <summary>Hides the stream panel and shows the regular viewer.</summary>
         void LeaveStreamingUI()
         {
             pnlStream.IsVisible = false;
             grdContent.IsVisible = true;
             grdMarker.IsVisible = true;
             scrSamplePos.IsVisible = true;
+            btnBackToStream.IsVisible = lastStreamStore != null && !IsStreamRunning;
+        }
+
+        /// <summary>Shows the whole-stream view of the last finished stream (File > Last stream, "Back to stream").</summary>
+        public void ShowStreamView()
+        {
+            var store = lastStreamStore;
+            if (store == null || IsStreamRunning)
+                return;
+
+            grdContent.IsVisible = false;
+            grdMarker.IsVisible = false;
+            scrSamplePos.IsVisible = false;
+            samplePreviewer.IsVisible = false;
+            pnlStream.IsVisible = true;
+            btnBackToStream.IsVisible = false;
+
+            if (streamView.Store != store)
+            {
+                SetStreamViewChannels(store);
+                streamView.Store = store;
+                streamView.EnterNavigation();
+                _ = ShowStreamSummary(store);
+            }
+            UpdateStreamButtons();
+            streamView.Focus();
+        }
+
+        /// <summary>Channel names and colours of the stream's channels, from the current capture settings when they match.</summary>
+        void SetStreamViewChannels(IStreamCaptureStore store)
+        {
+            var names = new string[store.ChannelCount];
+            var colors = new Avalonia.Media.Color?[store.ChannelCount];
+            var channels = session?.CaptureChannels;
+            for (int k = 0; k < store.ChannelCount; k++)
+            {
+                var ch = channels?.FirstOrDefault(c => c.ChannelNumber == store.FirstChannel + k);
+                names[k] = string.IsNullOrWhiteSpace(ch?.ChannelName) ? "" : ch!.ChannelName;
+                colors[k] = ch?.ChannelColor is uint col ? Avalonia.Media.Color.FromUInt32(col) : null;
+            }
+            streamView.ChannelNames = names;
+            streamView.ChannelColors = colors;
+        }
+
+        void UpdateStreamButtons()
+        {
+            bool running = IsStreamRunning;
+            bool finished = !running && lastStreamStore != null && lastStreamStore.SampleCount > 0;
+            btnStreamFollow.IsEnabled = running;
+            btnStreamAnalyze.IsEnabled = finished;
+            btnStreamSaveRaw.IsEnabled = finished;
+            btnStreamExportVcd.IsEnabled = finished;
+        }
+
+        /// <summary>Default maximum of samples loaded into the regular viewer (one byte per sample and channel).</summary>
+        public const int DefaultMaxStreamLoadSamples = 20_000_000;
+
+        /// <summary>Maximum samples "Analyze visible range" loads into the regular viewer.</summary>
+        public int MaxStreamLoadSamples { get; set; } = DefaultMaxStreamLoadSamples;
+
+        /// <summary>
+        /// Adopts a finished stream (e.g. replayed from a file) as the last stream and shows it in the stream view.
+        /// The window owns it from now on (disposed when replaced).
+        /// </summary>
+        public void ShowFinishedStream(IStreamCaptureStore store)
+        {
+            if (IsStreamRunning)
+                return;
+            if (lastStreamStore != store)
+            {
+                lastStreamStore?.Dispose();
+                lastStreamStore = store;
+            }
+            mnuStreamResult.IsEnabled = store.SampleCount > 0;
+            ShowStreamView();
+        }
+
+        /// <summary>
+        /// Loads the range visible in the stream view into the regular viewer. Ranges over MaxStreamLoadSamples ask
+        /// (or use loadFirstIfTooLarge when given, for automation) whether to load the first MaxStreamLoadSamples.
+        /// </summary>
+        public async Task<bool> AnalyzeVisibleRange(bool? loadFirstIfTooLarge = null)
+        {
+            var store = lastStreamStore;
+            if (store == null || IsStreamRunning)
+                return false;
+
+            var (first, count) = streamView.GetVisibleRange();
+            if (count <= 0)
+                return false;
+
+            if (count > MaxStreamLoadSamples)
+            {
+                double rate = store.SampleRate;
+                bool ok = loadFirstIfTooLarge ?? await this.ShowConfirm("Visible range too large",
+                    $"The visible range holds {count:n0} samples ({count / rate:0.###} s), the viewer can load at most {MaxStreamLoadSamples:n0} " +
+                    $"({MaxStreamLoadSamples / rate:0.###} s).\n\nLoad the first {MaxStreamLoadSamples:n0} samples of the visible range " +
+                    $"(from {first / rate:0.000###} s)? You can also zoom in and analyze a smaller range.");
+                if (!ok)
+                    return false;
+                count = MaxStreamLoadSamples;
+            }
+
+            return await LoadStreamWindow(store, first, (int)count);
         }
 
         /// <summary>Converts a window of a finished stream into a regular capture and shows it in the viewer.</summary>
-        public async Task LoadStreamWindow(IStreamCaptureStore store, long start, int count)
+        public async Task<bool> LoadStreamWindow(IStreamCaptureStore store, long start, int count)
         {
             CaptureSession newSession;
+            var names = streamView.Store == store ? streamView.ChannelNames : null;
 
             try
             {
-                newSession = await Task.Run(() => store.ToCaptureSession(start, count));
+                newSession = await Task.Run(() => store.ToCaptureSession(start, count, names));
             }
             catch (OutOfMemoryException)
             {
                 await this.ShowError("Not enough memory", "The selected window is too large, select fewer samples.");
-                return;
+                return false;
             }
             catch (Exception ex)
             {
                 await this.ShowError("Error loading stream", ex.Message);
-                return;
+                return false;
+            }
+
+            if (streamView.Store == store && streamView.ChannelColors is { } colors)
+            {
+                for (int k = 0; k < newSession.CaptureChannels.Length && k < colors.Length; k++)
+                    if (colors[k] is Avalonia.Media.Color col)
+                        newSession.CaptureChannels[k].ChannelColor = col.ToUInt32();
             }
 
             LeaveStreamingUI();
 
             if (newSession.TotalSamples == 0)
-                return;
+                return false;
 
             session = newSession;
 
@@ -438,6 +614,7 @@ namespace LogicAnalyzer
             LoadInfo();
             lblTrigger.Text = $"Stream, from {start / store.SampleRate:0.000###} s";
             lblValue.Text = "-";
+            return true;
         }
 
         /// <summary>First sample index where any channel changes, -1 if the capture is constant.</summary>
@@ -462,12 +639,61 @@ namespace LogicAnalyzer
             return best;
         }
 
-        private async void MnuStreamResult_Click(object? sender, RoutedEventArgs e)
+        private void MnuStreamResult_Click(object? sender, RoutedEventArgs e)
         {
-            if (lastStreamStore == null || IsStreamRunning)
-                return;
+            ShowStreamView();
+        }
 
-            await ShowStreamResult(lastStreamStore);
+        /// <summary>Asks for a file name and writes a change-only VCD of the whole stream (fast for RLE: written from the runs).</summary>
+        async Task<bool> ExportStreamVcd(IStreamCaptureStore store)
+        {
+            try
+            {
+                var sf = new SaveFileDialog();
+                sf.Filters ??= new List<FileDialogFilter>();
+                sf.Filters.Add(new FileDialogFilter { Name = "Value change dump", Extensions = new List<string> { "vcd" } });
+                sf.DefaultExtension = "vcd";
+                sf.InitialFileName = $"stream_{store.StartTime:yyyyMMdd_HHmmss}.vcd";
+                var file = await sf.ShowAsync(this);
+
+                if (string.IsNullOrWhiteSpace(file))
+                    return false;
+
+                await Task.Run(() => StreamExport.WriteVcd(store, file));
+                await this.ShowInfo("VCD exported", $"Exported {store.SampleCount:n0} samples to {file}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                await this.ShowError("Error exporting VCD", ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>Asks for a file name and writes the stream in its native format (packed words or RLE records, + .json description).</summary>
+        async Task<bool> SaveStreamRaw(IStreamCaptureStore store)
+        {
+            try
+            {
+                var sf = new SaveFileDialog();
+                sf.Filters ??= new List<FileDialogFilter>();
+                sf.Filters.Add(new FileDialogFilter { Name = store.Mode == StreamMode.Rle ? "RLE stream (run records)" : "Raw stream (packed words)", Extensions = new List<string> { "bin" } });
+                sf.DefaultExtension = "bin";
+                sf.InitialFileName = $"stream_{store.StartTime:yyyyMMdd_HHmmss}.bin";
+                var file = await sf.ShowAsync(this);
+
+                if (string.IsNullOrWhiteSpace(file))
+                    return false;
+
+                await Task.Run(() => store.SaveRaw(file));
+                await this.ShowInfo("Raw stream saved", $"Saved {store.SampleCount:n0} samples to {file}\nFormat description: {file}.json");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                await this.ShowError("Error saving raw stream", ex.Message);
+                return false;
+            }
         }
 
         async Task ShowStreamError(StreamError error)
