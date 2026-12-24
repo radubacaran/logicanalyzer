@@ -671,6 +671,10 @@ namespace LogicAnalyzer.Controls
             if (store == null || e.Handled)
                 return;
 
+            //Ctrl+Alt combinations belong to the window (UI zoom)
+            if ((e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Alt)) == (KeyModifiers.Control | KeyModifiers.Alt))
+                return;
+
             bool shift = (e.KeyModifiers & KeyModifiers.Shift) != 0;
             switch (e.Key)
             {

@@ -107,6 +107,7 @@ namespace LogicAnalyzer
             mnuDocs.Click += MnuDocs_Click;
             mnuAbout.Click += MnuAbout_Click;
             AddHandler(InputElement.KeyDownEvent, MainWindow_KeyDown, handledEventsToo: true);
+            InitializeUiZoom();
 
             tmrPower = new Timer((o) =>
             {
@@ -463,6 +464,9 @@ namespace LogicAnalyzer
 
         private void MainWindow_KeyDown(object? sender, Avalonia.Input.KeyEventArgs e)
         {
+            if (HandleUiZoomKey(e))
+                return;
+
             //The stream view handles its own keys
             if (pnlStream.IsVisible)
                 return;

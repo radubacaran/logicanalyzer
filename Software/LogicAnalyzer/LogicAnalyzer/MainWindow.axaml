@@ -8,6 +8,7 @@
         Title="LogicAnalyzer 6.0"
         Icon="/Assets/Ico40.ico"
         Background="#383838" MinWidth="800" MinHeight="600" Width="800" Height="600" WindowStartupLocation="CenterScreen">
+  <LayoutTransformControl Name="uiZoom">
   <DockPanel VerticalAlignment="Stretch">
     <Menu DockPanel.Dock="Top" Background="#f0202020">
         <MenuItem Header="_File">
@@ -19,6 +20,11 @@
           <Separator/>
           <MenuItem Header="_Exit" Name="mnuExit"/>
         </MenuItem>
+      <MenuItem Header="_View">
+        <MenuItem Header="Zoom _in" Name="mnuZoomIn" InputGesture="Ctrl+Alt+OemPlus"/>
+        <MenuItem Header="Zoom _out" Name="mnuZoomOut" InputGesture="Ctrl+Alt+OemMinus"/>
+        <MenuItem Header="_Reset zoom" Name="mnuZoomReset" InputGesture="Ctrl+Alt+D0"/>
+      </MenuItem>
       <MenuItem Header="Network settings" IsEnabled="False" Name="mnuSettings">
         <MenuItem Header="Update network settings" Name="mnuNetSettings"></MenuItem>
       </MenuItem>
@@ -196,4 +202,5 @@
     </Grid>
     </Panel>
   </DockPanel>
+  </LayoutTransformControl>
 </Window>
