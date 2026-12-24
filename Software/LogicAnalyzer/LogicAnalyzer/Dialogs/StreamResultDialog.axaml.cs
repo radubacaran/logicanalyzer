@@ -4,6 +4,7 @@ using LogicAnalyzer.Extensions;
 using SharedDriver;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 
 namespace LogicAnalyzer.Dialogs
@@ -143,7 +144,13 @@ namespace LogicAnalyzer.Dialogs
             if (activity is (long a0, long a1))
                 text += $" Signal changes between {a0 / store.SampleRate:0.000###} s and {a1 / store.SampleRate:0.000###} s.";
             else if (activityKnown)
-                text += " No signal changes in the whole stream: every channel is constant (nothing connected?).";
+            {
+                //Say which channels sit high, so a pin tied high is not mistaken for "nothing connected"
+                int v = store.SampleCount > 0 ? store.GetSample(0) : 0;
+                var high = Enumerable.Range(0, store.ChannelCount).Where(k => (v >> k & 1) != 0).Select(k => (store.FirstChannel + k + 1).ToString()).ToList();
+                text += " No signal changes in the whole stream: every channel is constant" +
+                    (high.Count > 0 ? $" (high: channel {string.Join(", ", high)}; the rest low)." : " (all low).");
+            }
 
             if (total > MaxLoadSamples)
                 text += $" The full stream is too large for the viewer: up to {MaxLoadSamples:n0} samples can be loaded at once; use Save raw or Export VCD to keep everything.";

@@ -417,7 +417,7 @@ namespace UITests
             var dlg2 = new StreamResultDialog();
             dlg2.Initialize(flat);
             Assert.Equal(0m, dlg2.FindControl<NumericUpDown>("nudStart")!.Value);
-            Assert.Contains("No signal changes", dlg2.FindControl<TextBlock>("lblWindow")!.Text);
+            Assert.Contains("(all low)", dlg2.FindControl<TextBlock>("lblWindow")!.Text);
             store.Dispose(); flat.Dispose();
         }
     }
