@@ -12,7 +12,7 @@ using System.Threading.Channels;
 namespace SharedDriver
 {
 
-    public class LogicAnalyzerDriver : AnalyzerDriverBase
+    public partial class LogicAnalyzerDriver : AnalyzerDriverBase
     {
         #region Constants and static vars
 
@@ -24,7 +24,7 @@ namespace SharedDriver
         #endregion
 
         #region Properties
-        public override bool IsCapturing { get { return capturing; } }
+        public override bool IsCapturing { get { return capturing || streaming; } }
         public override bool IsNetwork { get { return isNetwork; } }
         public override string? DeviceVersion { get { return version; } }
         public override int ChannelCount { get { return channelCount; } }
@@ -83,8 +83,10 @@ namespace SharedDriver
         private void InitSerialPort(string SerialPort, int Bauds)
         {
             sp = new SerialPort(SerialPort, Bauds);
-            sp.RtsEnable = true;
-            sp.DtrEnable = true;
+            //Pseudo-terminals (virtual ports, test fakes) reject modem control ioctls
+            bool isPty = SerialPort.StartsWith("/dev/pts/");
+            sp.RtsEnable = !isPty;
+            sp.DtrEnable = !isPty;
             sp.NewLine = "\n";
             sp.ReadBufferSize = 1024 * 1024;
             sp.WriteBufferSize = 1024 * 1024;
@@ -274,7 +276,7 @@ namespace SharedDriver
         {
             try
             {
-                if (capturing || baseStream == null || readResponse == null)
+                if (capturing || streaming || baseStream == null || readResponse == null)
                     return CaptureError.Busy;
 
                 if (Session.CaptureChannels == null || Session.CaptureChannels.Length < 0)
@@ -780,6 +782,8 @@ namespace SharedDriver
         #region IDisposable implementation
         public override void Dispose()
         {
+            StopStreamForDispose();
+
             try
             {
                 sp.Close();
@@ -825,4 +829,4 @@ namespace SharedDriver
         }
         #endregion
     }
-}
+}

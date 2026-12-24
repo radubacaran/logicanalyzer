@@ -32,6 +32,52 @@ namespace SharedDriver
         public abstract bool EnterBootloader();
         #endregion
 
+        #region Streaming Methods
+        /// <summary>True while a continuous stream is running.</summary>
+        public virtual bool IsStreaming { get { return false; } }
+
+        /// <summary>Queries the device streaming capabilities. Default: not supported.</summary>
+        public virtual StreamInfo GetStreamInfo()
+        {
+            return StreamInfo.Unsupported;
+        }
+
+        /// <summary>
+        /// Starts a continuous stream. Returns immediately; the driver's reader thread feeds the sink
+        /// until the stream ends (sink.OnCompleted is always called exactly once if this returns None).
+        /// </summary>
+        public virtual StreamError StartStream(StreamSession Session, IStreamSink Sink)
+        {
+            return StreamError.NotSupported;
+        }
+
+        /// <summary>Requests the stream to stop. The sink's OnCompleted fires once the device sends END.</summary>
+        public virtual bool StopStream()
+        {
+            return false;
+        }
+
+        /// <summary>Common host-side validation of a stream request against the device capabilities.</summary>
+        protected StreamError ValidateStreamSession(StreamSession Session, StreamInfo Info)
+        {
+            if (!Info.Supported)
+                return StreamError.NotSupported;
+
+            if (Session == null ||
+                !StreamSession.IsValidChannelCount(Session.ChannelCount) ||
+                (Info.ChannelCounts.Length > 0 && Array.IndexOf(Info.ChannelCounts, Session.ChannelCount) < 0) ||
+                Session.FirstChannel < 0 ||
+                Session.FirstChannel + Session.ChannelCount > ChannelCount ||
+                Session.FirstChannel > 255)
+                return StreamError.BadParams;
+
+            if (Session.Frequency <= 0 || Session.Frequency > Info.GetMaxFrequency(Session.ChannelCount))
+                return StreamError.BadFrequency;
+
+            return StreamError.None;
+        }
+        #endregion
+
         #region Device info
         public virtual CaptureMode GetCaptureMode(int[] Channels)
         {
