@@ -301,5 +301,124 @@ namespace UITests
             Assert.False(dlg2.FindControl<ComboBox>("ddMode")!.IsEnabled);
             dlg2.Close();
         }
+
+        [AvaloniaFact]
+        public async Task ResultDialog_LoadButton_ShowsSignalsInViewer()
+        {
+            Environment.SetEnvironmentVariable("LOGICANALYZER_EMULATOR", "1");
+
+            var window = new MainWindow { Width = 1280, Height = 800 };
+            window.Show();
+            window.ShowStreamResultDialog = true;
+            Dispatcher.UIThread.RunJobs();
+
+            var ddPorts = Control<ComboBox>(window, "ddPorts");
+            var items = ((System.Collections.IEnumerable)ddPorts.ItemsSource!).Cast<object>().ToList();
+            ddPorts.SelectedItem = items.First(i => (string?)i.GetType().GetProperty("Port")!.GetValue(i) == MainWindow.StreamEmulatorPortName);
+            var btnStream = Control<Button>(window, "btnStream");
+            Control<Button>(window, "btnOpenClose").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await PumpUntil(window, () => btnStream.IsEnabled, 10);
+
+            Assert.Equal(StreamError.None, await window.StartStreaming(new StreamSession { ChannelCount = 1, Frequency = 3_000_000, Source = StreamSource.Sparse, Mode = StreamMode.Rle }));
+            await Pump(window, 1.0);
+
+            //Stop like the user: the result dialog opens, then press "Load"
+            btnStream.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            StreamResultDialog? dlg = null;
+            await PumpUntil(window, () => (dlg = window.OwnedWindows.OfType<StreamResultDialog>().FirstOrDefault()) != null, 10);
+            SaveScreenshot(dlg!, "result_dialog");
+            Control<Button>(dlg!, "btnLoad").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await PumpUntil(window, () => !window.OwnedWindows.Any(), 10);
+            await Pump(window, 0.5);
+            SaveScreenshot(window, "dialog_loaded");
+
+            var session = (CaptureSession)typeof(MainWindow).GetField("session", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
+            Assert.True(session.TotalSamples > 100_000, $"loaded {session.TotalSamples}");
+            var ch = session.CaptureChannels[0].Samples!;
+            Assert.Contains((byte)1, ch);
+            Assert.Contains((byte)0, ch);
+
+            //The viewer shows the start of the loaded window with samples visible
+            var viewer = Control<SampleViewer>(window, "sampleViewer");
+            Assert.True(viewer.VisibleSamples > 0, $"visible {viewer.VisibleSamples}");
+            Assert.True(Control<Grid>(window, "grdContent").IsVisible);
+        }
+
+        /// <summary>Opt-in hardware test: set LA_REAL_PORT=/dev/ttyACMx (a real device with streaming firmware).</summary>
+        [AvaloniaFact]
+        public async Task RealDevice_ResultDialog_LoadButton()
+        {
+            var port = Environment.GetEnvironmentVariable("LA_REAL_PORT");
+            if (string.IsNullOrEmpty(port))
+                return;
+            var srcName = Environment.GetEnvironmentVariable("LA_REAL_SOURCE") ?? "Sparse";
+            var src = Enum.Parse<StreamSource>(srcName);
+
+            var window = new MainWindow { Width = 1280, Height = 800 };
+            window.Show();
+            window.ShowStreamResultDialog = true;
+            Dispatcher.UIThread.RunJobs();
+
+            var ddPorts = Control<ComboBox>(window, "ddPorts");
+            var items = ((System.Collections.IEnumerable)ddPorts.ItemsSource!).Cast<object>().ToList();
+            ddPorts.SelectedItem = items.First(i => (string?)i.GetType().GetProperty("Port")!.GetValue(i) == port);
+            var btnStream = Control<Button>(window, "btnStream");
+            Control<Button>(window, "btnOpenClose").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await PumpUntil(window, () => btnStream.IsEnabled, 15);
+
+            var sess = src == StreamSource.Pins
+                ? new StreamSession { FirstChannel = 0, ChannelCount = 8, Frequency = 1_000_000, Source = src, Mode = StreamMode.Rle }
+                : new StreamSession { ChannelCount = 1, Frequency = 5_000_000, Source = src, Mode = StreamMode.Rle };
+            Assert.Equal(StreamError.None, await window.StartStreaming(sess));
+            await Pump(window, 2.0);
+            SaveScreenshot(window, "real_streaming");
+
+            btnStream.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            StreamResultDialog? dlg = null;
+            await PumpUntil(window, () => (dlg = window.OwnedWindows.OfType<StreamResultDialog>().FirstOrDefault()) != null, 15);
+            SaveScreenshot(dlg!, "real_result_dialog");
+            Control<Button>(dlg!, "btnLoad").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await PumpUntil(window, () => !window.OwnedWindows.Any(), 15);
+            await Pump(window, 0.5);
+            SaveScreenshot(window, "real_loaded");
+
+            var session = (CaptureSession)typeof(MainWindow).GetField("session", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
+            Console.WriteLine($"REAL: loaded {session.TotalSamples} samples, {session.CaptureChannels.Length} channels, freq {session.Frequency}");
+            foreach (var c in session.CaptureChannels)
+                Console.WriteLine($"REAL: ch{c.ChannelNumber} ones={c.Samples!.Count(x => x != 0)}");
+            Control<Button>(window, "btnOpenClose").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        }
+
+        [AvaloniaFact]
+        public void ResultDialog_DefaultWindow_StartsAtActivity()
+        {
+            //100M samples at 20 MHz: idle, a burst of edges around sample 30M, then idle until the end
+            var store = new RleCaptureStore(new StreamSession { ChannelCount = 8, Frequency = 20_000_000, Mode = StreamMode.Rle });
+            store.OnRate(new StreamRate(200_000_000, 10));
+            var runs = new List<StreamRun> { new StreamRun(0, 30_000_000) };
+            for (int i = 0; i < 1000; i++)
+                runs.Add(new StreamRun((i & 1) == 0 ? 5u : 0u, 100));
+            runs.Add(new StreamRun(0, 100_000_000 - 30_000_000 - 100_000 + 1));
+            runs[0] = new StreamRun(0, 30_000_001); //first run carries the virtual sample
+            store.OnRuns(runs.ToArray(), 0);
+            store.OnCompleted(StreamEndReason.HostStop, store.SampleCount, null);
+
+            var dlg = new StreamResultDialog();
+            dlg.Initialize(store);
+            var start = (double)dlg.FindControl<NumericUpDown>("nudStart")!.Value!;
+            Assert.InRange(start * 20_000_000, 29_000_000, 30_000_000);
+            Assert.Contains("Signal changes between", dlg.FindControl<TextBlock>("lblWindow")!.Text);
+
+            //Constant stream: start at 0 and say so
+            var flat = new RleCaptureStore(new StreamSession { ChannelCount = 8, Frequency = 1_000_000, Mode = StreamMode.Rle });
+            flat.OnRate(new StreamRate(200_000_000, 200));
+            flat.OnRuns(new[] { new StreamRun(0, 5_000_001) }, 0);
+            flat.OnCompleted(StreamEndReason.HostStop, flat.SampleCount, null);
+            var dlg2 = new StreamResultDialog();
+            dlg2.Initialize(flat);
+            Assert.Equal(0m, dlg2.FindControl<NumericUpDown>("nudStart")!.Value);
+            Assert.Contains("No signal changes", dlg2.FindControl<TextBlock>("lblWindow")!.Text);
+            store.Dispose(); flat.Dispose();
+        }
     }
 }

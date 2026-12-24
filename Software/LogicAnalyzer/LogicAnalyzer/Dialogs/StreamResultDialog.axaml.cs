@@ -42,6 +42,48 @@ namespace LogicAnalyzer.Dialogs
             this.FixStartupPosition();
         }
 
+        (long first, long last)? activity;
+        bool activityKnown;
+
+        /// <summary>
+        /// Approximate first and last sample where any channel changes, from the decimated activity summary
+        /// (cheap for RLE; one pass over the data for raw). Null when the whole stream is constant.
+        /// </summary>
+        static (long first, long last)? FindActivity(IStreamCaptureStore store)
+        {
+            long total = store.SampleCount;
+            if (total < 2)
+                return null;
+
+            int columns = (int)Math.Min(4096, total);
+            int chans = store.ChannelCount;
+            var act = new byte[chans * columns];
+            store.GetActivity(0, total, columns, act);
+
+            //A bucket is active if a channel is both low and high in it, or differs from the previous bucket
+            int firstCol = -1, lastCol = -1;
+            for (int col = 0; col < columns; col++)
+            {
+                bool active = false;
+                for (int ch = 0; ch < chans && !active; ch++)
+                {
+                    byte v = act[ch * columns + col];
+                    active = v == 3 || (col > 0 && v != 0 && act[ch * columns + col - 1] != 0 && v != act[ch * columns + col - 1]);
+                }
+                if (active)
+                {
+                    if (firstCol < 0)
+                        firstCol = col;
+                    lastCol = col;
+                }
+            }
+
+            if (firstCol < 0)
+                return null;
+
+            return (total * firstCol / columns, Math.Min(total - 1, total * (lastCol + 1) / columns));
+        }
+
         public void Initialize(IStreamCaptureStore Store)
         {
             store = Store;
@@ -67,8 +109,17 @@ namespace LogicAnalyzer.Dialogs
             nudCount.Maximum = maxCount;
             nudCount.Value = count;
             nudStart.Maximum = (decimal)Math.Max(0, duration);
-            //Default: the end of the stream, continuing what the live view showed
-            nudStart.Value = (decimal)((total - count) / rate);
+
+            //Default window: start just before the first signal change, so the loaded view is not an idle stretch
+            //(at high rates the end of the stream is only a few ms and usually idle). No changes at all: the stream start.
+            //Raw streams are scanned sample by sample: skip very large ones to keep the dialog responsive
+            activityKnown = Store.Mode == StreamMode.Rle || Store.ByteCount <= 256L * 1024 * 1024;
+            activity = activityKnown ? FindActivity(Store) : null;
+            long defStart = 0;
+            if (activity is (long first, long last))
+                defStart = Math.Max(0, first - count / 20);
+            defStart = Math.Clamp(defStart, 0, Math.Max(0, total - count));
+            nudStart.Value = (decimal)(defStart / rate);
 
             btnLoad.IsEnabled = total > 0;
             btnSaveRaw.IsEnabled = total > 0;
@@ -88,6 +139,11 @@ namespace LogicAnalyzer.Dialogs
             count = Math.Clamp(count, 1, Math.Max(1, total - start));
 
             string text = $"Samples {start:n0} to {start + count - 1:n0} ({count / store.SampleRate:0.000###} s).";
+
+            if (activity is (long a0, long a1))
+                text += $" Signal changes between {a0 / store.SampleRate:0.000###} s and {a1 / store.SampleRate:0.000###} s.";
+            else if (activityKnown)
+                text += " No signal changes in the whole stream: every channel is constant (nothing connected?).";
 
             if (total > MaxLoadSamples)
                 text += $" The full stream is too large for the viewer: up to {MaxLoadSamples:n0} samples can be loaded at once; use Save raw or Export VCD to keep everything.";
