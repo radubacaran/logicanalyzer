@@ -6,7 +6,7 @@
         x:Class="LogicAnalyzer.Dialogs.StreamResultDialog"
         Background="#383838" Title="Stream finished"
         Icon="/Assets/Ico40.ico"
-        Width="520" Height="400" CanResize="False" WindowStartupLocation="CenterOwner">
+        Width="600" Height="400" CanResize="False" WindowStartupLocation="CenterOwner">
   <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" Margin="15">
     <Border Grid.Row="0" Name="brdStatus" CornerRadius="6" Padding="8,4" Background="#1B8005">
       <TextBlock Name="lblStatus" TextWrapping="Wrap"></TextBlock>
@@ -24,6 +24,7 @@
     </StackPanel>
     <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right">
       <Button Name="btnSaveRaw">Save raw...</Button>
+      <Button Name="btnExportVcd" Margin="10,0,0,0">Export VCD...</Button>
       <Button Name="btnLoad" Margin="10,0,0,0">Load into viewer</Button>
       <Button Name="btnClose" Margin="10,0,0,0">Close</Button>
     </StackPanel>

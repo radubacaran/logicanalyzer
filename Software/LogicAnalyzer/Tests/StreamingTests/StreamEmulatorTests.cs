@@ -90,6 +90,132 @@ namespace StreamingTests
             Assert.Equal(StreamError.BadFrequency, drv.StartStream(new StreamSession { ChannelCount = 8, Frequency = 0 }, sink));
         }
 
+        static (IStreamCaptureStore store, StreamPatternChecker? checker) Run(StreamEmulatorDriver drv, StreamSession s, int ms, bool stop = true)
+        {
+            var store = StreamStoreFactory.Create(s);
+            var checker = StreamPatternChecker.Create(s);
+            var done = new ManualResetEventSlim();
+            store.Completed += (o, e) => done.Set();
+            Assert.Equal(StreamError.None, drv.StartStream(s, new StreamCheckingSink(store, checker)));
+            Thread.Sleep(ms);
+            if (stop)
+                drv.StopStream();
+            Assert.True(done.Wait(10000));
+            Assert.False(drv.IsStreaming);
+            return (store, checker);
+        }
+
+        [Theory]
+        [InlineData(StreamMode.Rle, StreamSource.Sparse, 4_000_000)]
+        [InlineData(StreamMode.Rle, StreamSource.Dense, 200_000)]
+        [InlineData(StreamMode.Raw, StreamSource.Sparse, 4_000_000)]
+        [InlineData(StreamMode.Raw, StreamSource.Dense, 4_000_000)]
+        [InlineData(StreamMode.Raw, StreamSource.Counter, 3_000_000)]
+        public void TestSources_BothModes_CheckedExactly(StreamMode mode, StreamSource source, int freq)
+        {
+            using var drv = new StreamEmulatorDriver();
+            var s = new StreamSession { ChannelCount = source == StreamSource.Counter ? 8 : 1, Frequency = freq, Source = source, Mode = mode };
+            if (source == StreamSource.Counter) s.Frequency = 1_000_000;
+            var (store, checker) = Run(drv, s, 700);
+            using var _ = store;
+
+            Assert.Equal(mode, store.Mode);
+            Assert.Equal(StreamEndReason.HostStop, store.EndReason);
+            Assert.Null(store.EndError);
+            Assert.NotNull(store.Rate);
+            Assert.Equal(StreamRate.Nearest(200_000_000, s.Frequency), store.Rate);
+            Assert.Equal(0, checker!.ErrorCount);
+            Assert.Equal(store.SampleCount, checker.CheckedSamples);
+            Assert.InRange(store.SampleCount, (long)(store.SampleRate * 0.4), (long)(store.SampleRate * 1.5));
+
+            //The stored data is the pattern too
+            if (source == StreamSource.Sparse)
+            {
+                var c = new SparsePatternChecker();
+                long pos = 0;
+                store.ForEachRun(0, store.SampleCount, (v, st, l) => { c.CheckRuns(new[] { new StreamRun(v, l) }, pos); pos += l; });
+                c.Finish();
+                Assert.Equal(0, c.ErrorCount);
+            }
+        }
+
+        [Fact]
+        public void Rle_ActualRate_IsTheIntegerDivider()
+        {
+            //3 MHz from 200 MHz: 67 cycles → 2.985 MS/s
+            using var drv = new StreamEmulatorDriver();
+            var (store, _) = Run(drv, new StreamSession { ChannelCount = 1, Frequency = 3_000_000, Source = StreamSource.Sparse, Mode = StreamMode.Rle }, 300);
+            using var __ = store;
+            Assert.Equal(new StreamRate(200_000_000, 67), store.Rate);
+            Assert.Equal(200_000_000.0 / 67, store.SampleRate);
+            Assert.Equal(2_985_075, store.ToCaptureSession(0, 10).Frequency);
+        }
+
+        [Fact]
+        public void Rle_Pins_MultiChannel_MatchesSignal()
+        {
+            using var drv = new StreamEmulatorDriver();
+            var s = new StreamSession { FirstChannel = 4, ChannelCount = 8, Frequency = 16_000_000, Mode = StreamMode.Rle };
+            var (store, _) = Run(drv, s, 500);
+            using var __ = store;
+            Assert.Equal(StreamEndReason.HostStop, store.EndReason);
+            Assert.True(store.SampleCount > 4_000_000);
+            //Small storage compared to raw (1 byte per sample at 8 channels)
+            Assert.True(store.ByteCount < store.SampleCount / 50, $"bytes {store.ByteCount} for {store.SampleCount} samples");
+            var values = store.GetSampleValues(store.SampleCount - 50_000, 50_000);
+            for (int i = 0; i < values.Length; i += 13)
+                Assert.Equal(StreamEmulatorDriver.RlePinsValue(store.SampleCount - 50_000 + i, 8), values[i]);
+        }
+
+        [Fact]
+        public void Rle_DenseAboveRecordRate_Overflows()
+        {
+            //1 MS/s dense = 1M records/s, the emulated link drains 250k records/s
+            using var drv = new StreamEmulatorDriver { EmulatedMaxBytesPerSecond = 1_000_000 };
+            var (store, checker) = Run(drv, new StreamSession { ChannelCount = 1, Frequency = 1_000_000, Source = StreamSource.Dense, Mode = StreamMode.Rle }, 0, stop: false);
+            using var _ = store;
+            Assert.Equal(StreamEndReason.Overflow, store.EndReason);
+            Assert.Equal(0, checker!.ErrorCount);
+            Assert.True(store.SampleCount > 10_000);
+        }
+
+        [Fact]
+        public void Rle_DenseBelowRecordRate_DoesNotOverflow()
+        {
+            using var drv = new StreamEmulatorDriver { EmulatedMaxBytesPerSecond = 1_000_000 };
+            var (store, checker) = Run(drv, new StreamSession { ChannelCount = 1, Frequency = 200_000, Source = StreamSource.Dense, Mode = StreamMode.Rle }, 800);
+            using var _ = store;
+            Assert.Equal(StreamEndReason.HostStop, store.EndReason);
+            Assert.Equal(0, checker!.ErrorCount);
+        }
+
+        [Fact]
+        public void Rle_Validation()
+        {
+            using var drv = new StreamEmulatorDriver { EmulatedMaxBytesPerSecond = 1_000_000, EmulatedRleMaxFrequency = 16_000_000 };
+            var info = drv.GetStreamInfo();
+            Assert.True(info.RleSupported);
+            Assert.Equal(250_000, info.MaxRecordsPerSecond);
+            Assert.Equal(16_000_000, info.GetMaxFrequency(16, StreamMode.Rle));
+            var sink = new RunRecordingSink();
+            Assert.Equal(StreamError.BadFrequency, drv.StartStream(new StreamSession { ChannelCount = 1, Frequency = 16_000_001, Mode = StreamMode.Rle }, sink));
+            Assert.Equal(StreamError.BadParams, drv.StartStream(new StreamSession { ChannelCount = 1, Frequency = 1000, Mode = StreamMode.Rle, Source = StreamSource.Counter }, sink));
+            Assert.Equal(StreamError.BadParams, drv.StartStream(new StreamSession { ChannelCount = 2, Frequency = 1000, Source = StreamSource.Dense }, sink));
+            drv.EmulatedRleMaxFrequency = 0;
+            Assert.Equal(StreamError.BadMode, drv.StartStream(new StreamSession { ChannelCount = 1, Frequency = 1000, Mode = StreamMode.Rle }, sink));
+        }
+
+        [Fact]
+        public void Rle_StopImmediately_ZeroOrFewSamples_Clean()
+        {
+            using var drv = new StreamEmulatorDriver();
+            var (store, checker) = Run(drv, new StreamSession { ChannelCount = 1, Frequency = 1000, Source = StreamSource.Sparse, Mode = StreamMode.Rle }, 0);
+            using var _ = store;
+            Assert.Equal(StreamEndReason.HostStop, store.EndReason);
+            Assert.Null(store.EndError);
+            Assert.Equal(0, checker!.ErrorCount);
+        }
+
         [Fact]
         public void BaseDriver_DefaultsToUnsupported()
         {

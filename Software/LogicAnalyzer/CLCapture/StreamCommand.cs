@@ -9,29 +9,15 @@ namespace CLCapture
     /// <summary>"stream" verb: continuous capture to disk.</summary>
     public static class StreamCommand
     {
-        class CliSink : IStreamSink
+        static bool TryParseSource(string? text, out StreamSource source)
         {
-            public readonly StreamCaptureStore Store;
-            public readonly CounterPatternChecker? Checker;
-            public readonly TaskCompletionSource<bool> Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-            public CliSink(StreamSession session)
+            switch ((text ?? "pins").Trim().ToLowerInvariant())
             {
-                Store = new StreamCaptureStore(session);
-                if (session.TestPattern)
-                    Checker = new CounterPatternChecker(session.ChannelCount);
-            }
-
-            public void OnSamples(ReadOnlySpan<byte> packedWords, long firstSampleIndex, int sampleCount)
-            {
-                Checker?.Check(packedWords, firstSampleIndex, sampleCount);
-                Store.OnSamples(packedWords, firstSampleIndex, sampleCount);
-            }
-
-            public void OnCompleted(StreamEndReason reason, long totalSamples, string? error)
-            {
-                Store.OnCompleted(reason, totalSamples, error);
-                Done.TrySetResult(true);
+                case "pins": case "0": source = StreamSource.Pins; return true;
+                case "counter": case "1": source = StreamSource.Counter; return true;
+                case "sparse": case "2": source = StreamSource.Sparse; return true;
+                case "dense": case "3": source = StreamSource.Dense; return true;
+                default: source = StreamSource.Pins; return false;
             }
         }
 
@@ -65,9 +51,41 @@ namespace CLCapture
                 return -1;
             }
 
-            if (string.IsNullOrWhiteSpace(opts.OutputFile) && string.IsNullOrWhiteSpace(opts.CsvFile) && string.IsNullOrWhiteSpace(opts.VcdFile) && !opts.TestPattern)
+            if (!TryParseSource(opts.Source, out var source))
             {
-                Console.WriteLine("No output specified (use --output, --csv or --vcd, or --test-pattern for a check-only run).");
+                Console.WriteLine("Unknown source (use pins, counter, sparse or dense).");
+                return -1;
+            }
+
+            if (opts.TestPattern)
+            {
+                if (source != StreamSource.Pins && source != StreamSource.Counter)
+                {
+                    Console.WriteLine("--test-pattern is the counter source; it cannot be combined with --source " + opts.Source + ".");
+                    return -1;
+                }
+                source = StreamSource.Counter;
+            }
+
+            var mode = opts.Rle ? StreamMode.Rle : StreamMode.Raw;
+
+            if (source == StreamSource.Counter && mode == StreamMode.Rle)
+            {
+                Console.WriteLine("The counter source is only available in raw mode (use --source sparse or dense with --rle).");
+                return -1;
+            }
+
+            if (source == StreamSource.Sparse || source == StreamSource.Dense)
+            {
+                if (opts.ChannelCount != 1)
+                    Console.WriteLine("Test source " + source.ToString().ToLowerInvariant() + " uses one channel (GPIO0): channel count set to 1.");
+                opts.ChannelCount = 1;
+                opts.FirstChannel = 1;
+            }
+
+            if (string.IsNullOrWhiteSpace(opts.OutputFile) && string.IsNullOrWhiteSpace(opts.CsvFile) && string.IsNullOrWhiteSpace(opts.VcdFile) && source == StreamSource.Pins)
+            {
+                Console.WriteLine("No output specified (use --output, --csv or --vcd, or a test --source for a check-only run).");
                 return -1;
             }
 
@@ -76,7 +94,8 @@ namespace CLCapture
                 FirstChannel = opts.FirstChannel - 1,
                 ChannelCount = opts.ChannelCount,
                 Frequency = opts.Frequency,
-                TestPattern = opts.TestPattern
+                Source = source,
+                Mode = mode
             };
 
             AnalyzerDriverBase driver;
@@ -109,9 +128,16 @@ namespace CLCapture
                     return -1;
                 }
 
-                Console.WriteLine($"Streaming: max {info.MaxBytesPerSecond:n0} bytes/s, max {info.MaxFrequency:n0} Hz, channel counts {string.Join(",", info.ChannelCounts)}");
+                Console.WriteLine($"Streaming: max {info.MaxBytesPerSecond:n0} bytes/s, max {info.MaxFrequency:n0} Hz, channel counts {string.Join(",", info.ChannelCounts)}" +
+                    (info.RleSupported ? $"; RLE up to {info.RleMaxFrequency:n0} Hz, ~{info.MaxRecordsPerSecond:n0} edges/s sustained" : "; no RLE support"));
 
-                int maxFreq = info.GetMaxFrequency(session.ChannelCount);
+                if (mode == StreamMode.Rle && !info.RleSupported)
+                {
+                    Console.WriteLine("The device does not support RLE streaming (update the firmware or drop --rle).");
+                    return -1;
+                }
+
+                int maxFreq = info.GetMaxFrequency(session.ChannelCount, mode);
                 if (session.FirstChannel < 0 || session.FirstChannel + session.ChannelCount > driver.ChannelCount)
                 {
                     Console.WriteLine($"Channel block {opts.FirstChannel}..{opts.FirstChannel + opts.ChannelCount - 1} out of range (device has {driver.ChannelCount} channels).");
@@ -119,12 +145,17 @@ namespace CLCapture
                 }
                 if (session.Frequency <= 0 || session.Frequency > maxFreq)
                 {
-                    Console.WriteLine($"Frequency out of range for {session.ChannelCount} channels: maximum {maxFreq:n0} Hz ({info.MaxBytesPerSecond:n0} bytes/s).");
+                    Console.WriteLine(mode == StreamMode.Rle
+                        ? $"Frequency out of range: maximum {maxFreq:n0} Hz in RLE mode (STREAMRLEMAXFREQ)."
+                        : $"Frequency out of range for {session.ChannelCount} channels: maximum {maxFreq:n0} Hz ({info.MaxBytesPerSecond:n0} bytes/s).");
                     return -1;
                 }
 
-                var sink = new CliSink(session);
-                using var store = sink.Store;
+                using var store = StreamStoreFactory.Create(session);
+                var checker = StreamPatternChecker.Create(session);
+                var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                store.Completed += (s, e) => done.TrySetResult(true);
+                var sink = new StreamCheckingSink(store, checker);
 
                 using var stopCts = new CancellationTokenSource();
                 ConsoleCancelEventHandler onCancel = (s, e) =>
@@ -143,29 +174,49 @@ namespace CLCapture
                         return -1;
                     }
 
-                    double bw = StreamInfo.GetBandwidth(session.Frequency, session.ChannelCount);
-                    Console.WriteLine($"Streaming channels {opts.FirstChannel}..{opts.FirstChannel + opts.ChannelCount - 1} at {session.Frequency:n0} Hz ({bw / 1e6:0.000} MB/s){(session.TestPattern ? ", test pattern" : "")}. " +
-                        (opts.Duration > 0 ? $"Duration {opts.Duration} s." : "Press Ctrl+C to stop."));
+                    string what = session.Source == StreamSource.Pins ? "" : $", {session.Source.ToString().ToLowerInvariant()} test source";
+                    if (mode == StreamMode.Rle)
+                        Console.WriteLine($"Streaming channels {session.FirstChannel + 1}..{session.FirstChannel + session.ChannelCount} at {session.Frequency:n0} Hz, change-only (RLE){what}. " +
+                            $"Max sustained ~{info.MaxRecordsPerSecond:n0} edges/s; dense signals overflow. " +
+                            (opts.Duration > 0 ? $"Duration {opts.Duration} s." : "Press Ctrl+C to stop."));
+                    else
+                    {
+                        double bw = StreamInfo.GetBandwidth(session.Frequency, session.ChannelCount);
+                        Console.WriteLine($"Streaming channels {session.FirstChannel + 1}..{session.FirstChannel + session.ChannelCount} at {session.Frequency:n0} Hz ({bw / 1e6:0.000} MB/s){what}. " +
+                            (opts.Duration > 0 ? $"Duration {opts.Duration} s." : "Press Ctrl+C to stop."));
+                    }
 
                     var sw = Stopwatch.StartNew();
-                    bool stopSent = false;
-                    long lastSamples = 0;
+                    bool stopSent = false, rateShown = false;
+                    long lastSamples = 0, lastRecords = 0;
                     double lastTime = 0;
 
-                    while (!sink.Done.Task.IsCompleted)
+                    while (!done.Task.IsCompleted)
                     {
-                        await Task.WhenAny(sink.Done.Task, Task.Delay(100));
+                        await Task.WhenAny(done.Task, Task.Delay(100));
 
                         double t = sw.Elapsed.TotalSeconds;
 
-                        if (t - lastTime >= 1.0 || sink.Done.Task.IsCompleted)
+                        if (!rateShown && store.Rate is StreamRate r)
                         {
-                            long n = store.SampleCount;
-                            double rate = (t - lastTime) > 0 ? (n - lastSamples) / (t - lastTime) : 0;
-                            lastSamples = n; lastTime = t;
+                            rateShown = true;
+                            Console.WriteLine($"Actual rate: {r.Hz:n3} Hz ({r.SysClockHz:n0} Hz / {r.CyclesPerSample} cycles per sample)");
+                        }
 
-                            string check = sink.Checker != null ? $", counter errors {sink.Checker.ErrorCount}" : "";
-                            Console.WriteLine($"  {t,7:0.0} s  {n,14:n0} samples  {store.ByteCount / 1048576.0,9:0.0} MiB  {rate / 1e6,7:0.000} MS/s{check}");
+                        if (t - lastTime >= 1.0 || done.Task.IsCompleted)
+                        {
+                            long n = mode == StreamMode.Rle ? store.GetLiveSampleCount() : store.SampleCount;
+                            long recs = store.RecordCount;
+                            double dt = t - lastTime;
+                            double rate = dt > 0 ? (n - lastSamples) / dt : 0;
+                            double recRate = dt > 0 ? (recs - lastRecords) / dt : 0;
+                            lastSamples = n; lastRecords = recs; lastTime = t;
+
+                            string check = checker != null ? $", pattern errors {checker.ErrorCount}" : "";
+                            if (mode == StreamMode.Rle)
+                                Console.WriteLine($"  {t,7:0.0} s  {n,14:n0} samples  {recs,12:n0} records  {recRate,10:n0} rec/s  ratio {CompressionText(store)}{check}");
+                            else
+                                Console.WriteLine($"  {t,7:0.0} s  {n,14:n0} samples  {store.ByteCount / 1048576.0,9:0.0} MiB  {rate / 1e6,7:0.000} MS/s{check}");
                         }
 
                         if (!stopSent && (stopCts.IsCancellationRequested || (opts.Duration > 0 && t >= opts.Duration)))
@@ -182,18 +233,25 @@ namespace CLCapture
                 }
 
                 long total = store.SampleCount;
-                Console.WriteLine($"Stream ended: {store.EndReason.Describe()}{(store.EndError != null ? " - " + store.EndError : "")}");
-                Console.WriteLine($"Total samples: {total:n0} ({total / (double)session.Frequency:0.000} s)");
+                string endText = store.EndReason == StreamEndReason.Overflow && mode == StreamMode.Rle
+                    ? "Device overflow: too many edges for the USB link, stream stopped"
+                    : store.EndReason.Describe();
+                Console.WriteLine($"Stream ended: {endText}{(store.EndError != null ? " - " + store.EndError : "")}");
+                Console.WriteLine($"Total samples: {total:n0} ({store.Duration:0.000###} s at {store.SampleRate:n3} Hz)");
+                if (mode == StreamMode.Rle)
+                    Console.WriteLine($"Records: {store.RecordCount:n0} ({store.ByteCount / 1048576.0:0.00} MiB), compression {CompressionText(store)} vs raw, " +
+                        $"average {(store.Duration > 0 ? store.RecordCount / store.Duration : 0):n0} records/s");
 
-                bool ok = store.EndReason.IsClean();
+                bool ok = store.EndReason.IsClean() && store.EndError == null;
 
-                if (sink.Checker != null)
+                if (checker != null)
                 {
-                    if (sink.Checker.ErrorCount == 0)
-                        Console.WriteLine($"Test pattern OK: {sink.Checker.CheckedSamples:n0} samples verified.");
+                    if (checker.ErrorCount == 0)
+                        Console.WriteLine($"Test pattern OK: {checker.CheckedSamples:n0} samples verified" +
+                            (checker is RunPatternChecker rc ? $" ({rc.CheckedRuns:n0} runs)." : "."));
                     else
                     {
-                        Console.WriteLine($"Test pattern FAILED: {sink.Checker.ErrorCount:n0} errors, first: {sink.Checker.FirstError}");
+                        Console.WriteLine($"Test pattern FAILED: {checker.ErrorCount:n0} errors, first: {checker.FirstError}");
                         ok = false;
                     }
                 }
@@ -207,13 +265,13 @@ namespace CLCapture
                 if (!string.IsNullOrWhiteSpace(opts.CsvFile))
                 {
                     Console.WriteLine($"Writing {opts.CsvFile}...");
-                    ExportChanges(store, opts.CsvFile, false);
+                    StreamExport.WriteCsv(store, opts.CsvFile);
                 }
 
                 if (!string.IsNullOrWhiteSpace(opts.VcdFile))
                 {
                     Console.WriteLine($"Writing {opts.VcdFile}...");
-                    ExportChanges(store, opts.VcdFile, true);
+                    StreamExport.WriteVcd(store, opts.VcdFile);
                 }
 
                 Console.WriteLine("Done.");
@@ -226,80 +284,13 @@ namespace CLCapture
             }
         }
 
-        /// <summary>Writes a change-only CSV or a VCD.</summary>
-        static void ExportChanges(StreamCaptureStore store, string path, bool vcd)
+        /// <summary>Raw size (channelCount bits per sample) over the stored size.</summary>
+        static string CompressionText(IStreamCaptureStore store)
         {
-            int c = store.ChannelCount;
-            using var sw = new StreamWriter(path, false, new UTF8Encoding(false), 1 << 20);
-            var inv = CultureInfo.InvariantCulture;
-
-            //VCD time: integer ns if the sample period is a whole number of ns, otherwise ps (rounded)
-            double periodNs = 1e9 / store.Frequency;
-            bool nsTicks = Math.Abs(periodNs - Math.Round(periodNs)) < 1e-9;
-            double tickPerSample = nsTicks ? Math.Round(periodNs) : 1e12 / store.Frequency;
-
-            //VCD identifiers: printable chars starting at '!'
-            string Id(int k) => ((char)('!' + k)).ToString();
-
-            if (vcd)
-            {
-                sw.WriteLine($"$date {store.StartTime:yyyy-MM-dd HH:mm:ss} $end");
-                sw.WriteLine("$version LogicAnalyzer stream $end");
-                sw.WriteLine(nsTicks ? "$timescale 1 ns $end" : "$timescale 1 ps $end");
-                sw.WriteLine("$scope module logic $end");
-                for (int k = 0; k < c; k++)
-                    sw.WriteLine($"$var wire 1 {Id(k)} CH{store.FirstChannel + k + 1} $end");
-                sw.WriteLine("$upscope $end");
-                sw.WriteLine("$enddefinitions $end");
-            }
-            else
-            {
-                sw.WriteLine("sample,time_s," + string.Join(",", Enumerable.Range(0, c).Select(k => $"CH{store.FirstChannel + k + 1}")));
-            }
-
-            long total = store.SampleCount;
-            const int Chunk = 1 << 20;
-            int last = -1;
-            var sb = new StringBuilder();
-
-            for (long start = 0; start < total; start += Chunk)
-            {
-                var values = store.GetSampleValues(start, (int)Math.Min(Chunk, total - start));
-                for (int i = 0; i < values.Length; i++)
-                {
-                    int v = values[i];
-                    if (v == last)
-                        continue;
-
-                    long idx = start + i;
-                    sb.Clear();
-
-                    if (vcd)
-                    {
-                        long tick = (long)Math.Round(idx * tickPerSample);
-                        sb.Append('#').Append(tick).Append('\n');
-                        for (int k = 0; k < c; k++)
-                        {
-                            int bit = (v >> k) & 1;
-                            if (last < 0 || ((last >> k) & 1) != bit)
-                                sb.Append(bit).Append(Id(k)).Append('\n');
-                        }
-                    }
-                    else
-                    {
-                        sb.Append(idx).Append(',').Append((idx / (double)store.Frequency).ToString("0.#########", inv));
-                        for (int k = 0; k < c; k++)
-                            sb.Append(',').Append((v >> k) & 1);
-                        sb.Append('\n');
-                    }
-
-                    sw.Write(sb);
-                    last = v;
-                }
-            }
-
-            if (vcd && total > 0)
-                sw.WriteLine($"#{(long)Math.Round(total * tickPerSample)}");
+            double raw = store.SampleCount * (double)store.ChannelCount / 8;
+            double stored = Math.Max(4, store.ByteCount);
+            double ratio = raw / stored;
+            return ratio >= 100 ? $"{ratio:n0}:1" : ratio >= 1 ? $"{ratio:0.0}:1" : $"{ratio:0.00}:1";
         }
     }
 }

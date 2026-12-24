@@ -6,28 +6,32 @@
         x:Class="LogicAnalyzer.Dialogs.StreamDialog"
         Background="#383838" Title="Stream settings"
         Icon="/Assets/Ico40.ico"
-        Width="460" Height="330" CanResize="False" WindowStartupLocation="CenterOwner">
-  <Grid ColumnDefinitions="130,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,*" Margin="15">
-    <TextBlock Grid.Row="0" VerticalAlignment="Center">First channel:</TextBlock>
-    <ComboBox Grid.Row="0" Grid.Column="1" Name="ddFirstChannel" HorizontalAlignment="Stretch" Margin="0,4"></ComboBox>
+        Width="480" Height="420" CanResize="False" WindowStartupLocation="CenterOwner">
+  <Grid ColumnDefinitions="130,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,*" Margin="15">
+    <TextBlock Grid.Row="0" VerticalAlignment="Center">Mode:</TextBlock>
+    <ComboBox Grid.Row="0" Grid.Column="1" Name="ddMode" HorizontalAlignment="Stretch" Margin="0,4"></ComboBox>
 
-    <TextBlock Grid.Row="1" VerticalAlignment="Center">Channels:</TextBlock>
-    <ComboBox Grid.Row="1" Grid.Column="1" Name="ddChannelCount" HorizontalAlignment="Stretch" Margin="0,4"></ComboBox>
+    <TextBlock Grid.Row="1" VerticalAlignment="Center">Source:</TextBlock>
+    <ComboBox Grid.Row="1" Grid.Column="1" Name="ddSource" HorizontalAlignment="Stretch" Margin="0,4"></ComboBox>
 
-    <TextBlock Grid.Row="2" VerticalAlignment="Center">Frequency (Hz):</TextBlock>
-    <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Margin="0,4">
+    <TextBlock Grid.Row="2" VerticalAlignment="Center">First channel:</TextBlock>
+    <ComboBox Grid.Row="2" Grid.Column="1" Name="ddFirstChannel" HorizontalAlignment="Stretch" Margin="0,4"></ComboBox>
+
+    <TextBlock Grid.Row="3" VerticalAlignment="Center">Channels:</TextBlock>
+    <ComboBox Grid.Row="3" Grid.Column="1" Name="ddChannelCount" HorizontalAlignment="Stretch" Margin="0,4"></ComboBox>
+
+    <TextBlock Grid.Row="4" VerticalAlignment="Center">Frequency (Hz):</TextBlock>
+    <StackPanel Grid.Row="4" Grid.Column="1" Orientation="Horizontal" Margin="0,4">
       <NumericUpDown Name="nudFrequency" Width="200" Height="32" Minimum="1" Maximum="100000000" Value="1000000" FormatString="#,##0" Increment="1000"></NumericUpDown>
       <Button Name="btnMax" Margin="10,0,0,0">Max</Button>
     </StackPanel>
 
-    <TextBlock Grid.Row="3" Grid.ColumnSpan="2" Name="lblChannels" Margin="0,6,0,0" Foreground="LightGray"></TextBlock>
-    <Border Grid.Row="4" Grid.ColumnSpan="2" Name="brdBandwidth" CornerRadius="6" Padding="8,4" Margin="0,6,0,0" Background="#1B8005">
+    <TextBlock Grid.Row="5" Grid.ColumnSpan="2" Name="lblChannels" Margin="0,6,0,0" Foreground="LightGray" TextWrapping="Wrap"></TextBlock>
+    <Border Grid.Row="6" Grid.ColumnSpan="2" Name="brdBandwidth" CornerRadius="6" Padding="8,4" Margin="0,6,0,0" Background="#1B8005">
       <TextBlock Name="lblBandwidth" TextWrapping="Wrap"></TextBlock>
     </Border>
 
-    <CheckBox Grid.Row="5" Grid.ColumnSpan="2" Name="ckTestPattern" Margin="0,8,0,0">Test pattern (device counter instead of inputs)</CheckBox>
-
-    <StackPanel Grid.Row="6" Grid.ColumnSpan="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom">
+    <StackPanel Grid.Row="7" Grid.ColumnSpan="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom">
       <Button Name="btnAccept">Start streaming</Button>
       <Button Name="btnCancel" Margin="10,0,0,0">Cancel</Button>
     </StackPanel>

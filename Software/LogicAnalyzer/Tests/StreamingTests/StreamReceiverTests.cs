@@ -42,23 +42,26 @@ namespace StreamingTests
         [Fact]
         public void SequenceWraps_IsAccepted()
         {
-            var data = Proto.CounterStream(8, packets: 10, wordsPerPacket: 16, firstSeq: 65530);
+            //RATE is seq 0, so 65540 data packets wrap the u16 sequence
+            var data = Proto.CounterStream(8, packets: 65540, wordsPerPacket: 1);
             var sink = new RecordingSink();
             var rx = new StreamReceiver(8, sink);
             rx.Feed(data);
             rx.CompleteSink();
             Assert.Equal(StreamEndReason.HostStop, sink.Reason);
-            Assert.Equal(10 * 16 * 4, sink.Total);
+            Assert.Null(sink.Error);
+            Assert.Equal(65540L * 4, sink.Total);
         }
 
         [Fact]
         public void SequenceGap_EndsStreamWithError_KeepsDataBeforeGap()
         {
             var ms = new MemoryStream();
-            ms.Write(StreamReceiver.BuildDataPacket(0, Proto.CounterPayload(0, 64, 8)));
-            ms.Write(StreamReceiver.BuildDataPacket(1, Proto.CounterPayload(64, 64, 8)));
-            ms.Write(StreamReceiver.BuildDataPacket(3, Proto.CounterPayload(128, 64, 8))); //seq 2 lost
-            ms.Write(StreamReceiver.BuildEndPacket(4, 192, 0));
+            ms.Write(Proto.Rate());
+            ms.Write(StreamReceiver.BuildDataPacket(1, Proto.CounterPayload(0, 64, 8)));
+            ms.Write(StreamReceiver.BuildDataPacket(2, Proto.CounterPayload(64, 64, 8)));
+            ms.Write(StreamReceiver.BuildDataPacket(4, Proto.CounterPayload(128, 64, 8))); //seq 2 lost
+            ms.Write(StreamReceiver.BuildEndPacket(5, 192, 0));
 
             var sink = new RecordingSink();
             var rx = new StreamReceiver(8, sink);
@@ -67,7 +70,7 @@ namespace StreamingTests
 
             Assert.Equal(StreamEndReason.SequenceError, sink.Reason);
             Assert.Equal(128, sink.Total);
-            Assert.Contains("expected packet 2", sink.Error);
+            Assert.Contains("expected packet 3", sink.Error);
             Assert.True(rx.TrailingBytes > 0);
         }
 
@@ -75,12 +78,13 @@ namespace StreamingTests
         public void BadMagic_EndsStreamWithProtocolError_NoResync()
         {
             var ms = new MemoryStream();
-            ms.Write(StreamReceiver.BuildDataPacket(0, Proto.CounterPayload(0, 64, 8)));
-            var bad = StreamReceiver.BuildDataPacket(1, Proto.CounterPayload(64, 64, 8));
+            ms.Write(Proto.Rate());
+            ms.Write(StreamReceiver.BuildDataPacket(1, Proto.CounterPayload(0, 64, 8)));
+            var bad = StreamReceiver.BuildDataPacket(2, Proto.CounterPayload(64, 64, 8));
             bad[0] = 0x00;
             ms.Write(bad);
-            ms.Write(StreamReceiver.BuildDataPacket(2, Proto.CounterPayload(128, 64, 8)));
-            ms.Write(StreamReceiver.BuildEndPacket(3, 192, 0));
+            ms.Write(StreamReceiver.BuildDataPacket(3, Proto.CounterPayload(128, 64, 8)));
+            ms.Write(StreamReceiver.BuildEndPacket(4, 192, 0));
 
             var sink = new RecordingSink();
             var rx = new StreamReceiver(8, sink);
@@ -98,9 +102,10 @@ namespace StreamingTests
         public void BadDataLength_IsProtocolError(int len)
         {
             var pkt = new byte[8 + 16];
-            StreamReceiver.WriteHeader(pkt, StreamReceiver.TypeData, 0, 0, len);
+            StreamReceiver.WriteHeader(pkt, StreamReceiver.TypeData, 0, 1, len);
             var sink = new RecordingSink();
             var rx = new StreamReceiver(4, sink);
+            rx.Feed(Proto.Rate());
             rx.Feed(pkt);
             rx.CompleteSink();
             Assert.Equal(StreamEndReason.ProtocolError, sink.Reason);
@@ -111,9 +116,10 @@ namespace StreamingTests
         public void UnknownType_IsProtocolError()
         {
             var pkt = new byte[8];
-            StreamReceiver.WriteHeader(pkt, 7, 0, 0, 0);
+            StreamReceiver.WriteHeader(pkt, 7, 0, 1, 0);
             var sink = new RecordingSink();
             var rx = new StreamReceiver(4, sink);
+            rx.Feed(Proto.Rate());
             rx.Feed(pkt);
             rx.CompleteSink();
             Assert.Equal(StreamEndReason.ProtocolError, sink.Reason);
@@ -136,9 +142,10 @@ namespace StreamingTests
         public void OverflowFlagOnData_DiscardsNonContiguousData()
         {
             var ms = new MemoryStream();
-            ms.Write(StreamReceiver.BuildDataPacket(0, Proto.CounterPayload(0, 64, 8)));
-            ms.Write(StreamReceiver.BuildDataPacket(1, Proto.CounterPayload(1000, 64, 8), StreamReceiver.FlagOverflow));
-            ms.Write(StreamReceiver.BuildEndPacket(2, 128, 1, StreamReceiver.FlagOverflow));
+            ms.Write(Proto.Rate());
+            ms.Write(StreamReceiver.BuildDataPacket(1, Proto.CounterPayload(0, 64, 8)));
+            ms.Write(StreamReceiver.BuildDataPacket(2, Proto.CounterPayload(1000, 64, 8), StreamReceiver.FlagOverflow));
+            ms.Write(StreamReceiver.BuildEndPacket(3, 128, 1, StreamReceiver.FlagOverflow));
             var sink = new RecordingSink();
             var rx = new StreamReceiver(8, sink);
             rx.Feed(ms.ToArray());
@@ -217,9 +224,10 @@ namespace StreamingTests
         public void EmptyDataPacket_IsAccepted()
         {
             var ms = new MemoryStream();
-            ms.Write(StreamReceiver.BuildDataPacket(0, ReadOnlySpan<byte>.Empty));
-            ms.Write(StreamReceiver.BuildDataPacket(1, Proto.CounterPayload(0, 8, 4)));
-            ms.Write(StreamReceiver.BuildEndPacket(2, 8, 0));
+            ms.Write(Proto.Rate());
+            ms.Write(StreamReceiver.BuildDataPacket(1, ReadOnlySpan<byte>.Empty));
+            ms.Write(StreamReceiver.BuildDataPacket(2, Proto.CounterPayload(0, 8, 4)));
+            ms.Write(StreamReceiver.BuildEndPacket(3, 8, 0));
             var sink = new RecordingSink();
             var rx = new StreamReceiver(4, sink);
             Proto.FeedChunked(rx, ms.ToArray(), () => 1);
@@ -229,10 +237,12 @@ namespace StreamingTests
         }
 
         [Fact]
-        public void StreamRequest_IsPackedLittleEndian7Bytes()
+        public void StreamRequest_IsPackedLittleEndian8Bytes()
         {
             var req = LogicAnalyzerDriver.BuildStreamRequest(new StreamSession { FirstChannel = 3, ChannelCount = 8, Frequency = 0x01020304, TestPattern = true });
-            Assert.Equal(new byte[] { 3, 8, 0x04, 0x03, 0x02, 0x01, 1 }, req);
+            Assert.Equal(new byte[] { 3, 8, 0x04, 0x03, 0x02, 0x01, 1, 0 }, req);
+            req = LogicAnalyzerDriver.BuildStreamRequest(new StreamSession { FirstChannel = 0, ChannelCount = 1, Frequency = 16_000_000, Source = StreamSource.Sparse, Mode = StreamMode.Rle });
+            Assert.Equal(new byte[] { 0, 1, 0x00, 0x24, 0xF4, 0x00, 2, 1 }, req);
         }
 
         [Fact]

@@ -14,6 +14,12 @@ namespace SharedDriver
         public int MaxFrequency { get; set; }
         /// <summary>Allowed channel counts (subset of 1, 2, 4, 8, 16).</summary>
         public int[] ChannelCounts { get; set; } = Array.Empty<int>();
+        /// <summary>STREAMRLE:1, the device supports the RLE (change-only) mode.</summary>
+        public bool RleSupported { get; set; }
+        /// <summary>STREAMRLEMAXFREQ: maximum sample rate in RLE mode (any channel count).</summary>
+        public int RleMaxFrequency { get; set; }
+        /// <summary>RLE bandwidth limit: records (runs) per second the device can sustain (STREAMMAXBYTES / 4).</summary>
+        public int MaxRecordsPerSecond => MaxBytesPerSecond / 4;
 
         public static StreamInfo Unsupported => new StreamInfo { Supported = false };
 
@@ -22,8 +28,20 @@ namespace SharedDriver
         /// </summary>
         public int GetMaxFrequency(int channelCount)
         {
+            return GetMaxFrequency(channelCount, StreamMode.Raw);
+        }
+
+        /// <summary>
+        /// Highest usable sample rate for a channel count and mode. RLE: STREAMRLEMAXFREQ for any channel count
+        /// (the bandwidth limit is in records/s and depends on the signal, not the rate).
+        /// </summary>
+        public int GetMaxFrequency(int channelCount, StreamMode mode)
+        {
             if (!Supported || channelCount <= 0)
                 return 0;
+
+            if (mode == StreamMode.Rle)
+                return RleSupported ? RleMaxFrequency : 0;
 
             long byBandwidth = (long)MaxBytesPerSecond * 8 / channelCount;
             return (int)Math.Min(MaxFrequency, byBandwidth);
@@ -36,6 +54,96 @@ namespace SharedDriver
         }
     }
 
+    /// <summary>STREAM_START mode byte.</summary>
+    public enum StreamMode
+    {
+        /// <summary>Packed samples (DATA packets).</summary>
+        Raw = 0,
+        /// <summary>Change-only: one 32-bit record per run of identical samples (RLE_DATA packets).</summary>
+        Rle = 1
+    }
+
+    /// <summary>STREAM_START source byte.</summary>
+    public enum StreamSource
+    {
+        /// <summary>Input pins.</summary>
+        Pins = 0,
+        /// <summary>Internal counter, value = sample index truncated to channelCount bits (raw mode only).</summary>
+        Counter = 1,
+        /// <summary>Sparse test pattern on GPIO0: run k is (k mod 64)+1 samples, alternating level (1 channel).</summary>
+        Sparse = 2,
+        /// <summary>Dense test pattern on GPIO0: toggles every sample (1 channel).</summary>
+        Dense = 3
+    }
+
+    /// <summary>
+    /// Exact sample rate reported by the device in the RATE packet: sysClockHz / cyclesPerSample samples per second.
+    /// </summary>
+    public readonly struct StreamRate : IEquatable<StreamRate>
+    {
+        public uint SysClockHz { get; }
+        public uint CyclesPerSample { get; }
+
+        public StreamRate(uint SysClockHz, uint CyclesPerSample)
+        {
+            this.SysClockHz = SysClockHz;
+            this.CyclesPerSample = CyclesPerSample;
+        }
+
+        public bool IsValid => SysClockHz > 0 && CyclesPerSample > 0;
+
+        /// <summary>Samples per second (exact value is the rational SysClockHz / CyclesPerSample).</summary>
+        public double Hz => IsValid ? (double)SysClockHz / CyclesPerSample : 0;
+
+        /// <summary>Sample period in seconds.</summary>
+        public double Period => IsValid ? (double)CyclesPerSample / SysClockHz : 0;
+
+        /// <summary>Time of a sample index in seconds.</summary>
+        public double TimeOf(long sampleIndex) => IsValid ? (double)((decimal)sampleIndex * CyclesPerSample / SysClockHz) : 0;
+
+        /// <summary>Time of a sample index in integer units of 10^-exponent s (rounded to nearest), exact integer math.</summary>
+        public long TicksOf(long sampleIndex, int exponent)
+        {
+            Int128 num = (Int128)sampleIndex * CyclesPerSample * Pow10(exponent);
+            Int128 den = SysClockHz;
+            return (long)((num + den / 2) / den);
+        }
+
+        /// <summary>Sample index nearest to a time in seconds.</summary>
+        public long SampleAt(double seconds) => (long)Math.Round(seconds * Hz);
+
+        /// <summary>True if every sample falls exactly on a tick of 10^-exponent s.</summary>
+        public bool IsExactIn(int exponent) => IsValid && ((Int128)CyclesPerSample * Pow10(exponent)) % SysClockHz == 0;
+
+        static Int128 Pow10(int e)
+        {
+            Int128 r = 1;
+            for (int i = 0; i < e; i++) r *= 10;
+            return r;
+        }
+
+        /// <summary>Rate a device with this system clock would report for a request (integer cycles per sample, nearest).</summary>
+        public static StreamRate Nearest(uint sysClockHz, int frequency)
+        {
+            uint cps = (uint)Math.Max(1, Math.Round((double)sysClockHz / Math.Max(1, frequency)));
+            return new StreamRate(sysClockHz, cps);
+        }
+
+        public bool Equals(StreamRate other) => SysClockHz == other.SysClockHz && CyclesPerSample == other.CyclesPerSample;
+        public override bool Equals(object? obj) => obj is StreamRate r && Equals(r);
+        public override int GetHashCode() => HashCode.Combine(SysClockHz, CyclesPerSample);
+        public override string ToString() => $"{Hz:0.###} Hz ({SysClockHz} / {CyclesPerSample})";
+    }
+
+    /// <summary>One run of identical samples (RLE): Value (bit k = channel FirstChannel+k) repeated Length times.</summary>
+    public readonly struct StreamRun
+    {
+        public uint Value { get; }
+        public long Length { get; }
+        public StreamRun(uint Value, long Length) { this.Value = Value; this.Length = Length; }
+        public override string ToString() => $"{Value:X}x{Length}";
+    }
+
     /// <summary>
     /// Parameters of a streaming session: a contiguous block of channels sampled at a fixed rate.
     /// </summary>
@@ -46,8 +154,26 @@ namespace SharedDriver
         /// <summary>Channel count, one of 1, 2, 4, 8, 16.</summary>
         public int ChannelCount { get; set; } = 8;
         public int Frequency { get; set; }
-        /// <summary>If true the device streams its internal counter (source = 1) instead of the input pins.</summary>
-        public bool TestPattern { get; set; }
+        /// <summary>
+        /// Compatibility alias: true = Source is the internal counter (source = 1). Setting false only clears the counter source.
+        /// (Declared before Source so serializers restore Source last.)
+        /// </summary>
+        public bool TestPattern
+        {
+            get { return Source == StreamSource.Counter; }
+            set
+            {
+                if (value) Source = StreamSource.Counter;
+                else if (Source == StreamSource.Counter) Source = StreamSource.Pins;
+            }
+        }
+        /// <summary>Sample source (pins or a device test pattern).</summary>
+        public StreamSource Source { get; set; }
+        /// <summary>Raw (packed samples) or RLE (change-only records).</summary>
+        public StreamMode Mode { get; set; }
+
+        /// <summary>True for sources generated by the device (counter, sparse, dense): the host can verify every sample.</summary>
+        public bool IsTestSource => Source != StreamSource.Pins;
 
         public int SamplesPerWord => 32 / ChannelCount;
 
@@ -70,7 +196,9 @@ namespace SharedDriver
         /// <summary>Streaming requested over WiFi (device reply STREAM_ERROR:WIFI).</summary>
         WiFi,
         /// <summary>No answer or unexpected answer from the device.</summary>
-        HardwareError
+        HardwareError,
+        /// <summary>The device does not support the requested mode for these parameters (STREAM_ERROR:MODE).</summary>
+        BadMode
     }
 
     public enum StreamEndReason
@@ -127,9 +255,28 @@ namespace SharedDriver
         void OnSamples(ReadOnlySpan<byte> packedWords, long firstSampleIndex, int sampleCount);
 
         /// <summary>
+        /// Exact sample rate from the RATE packet. Called once, before any samples. Default: ignored.
+        /// </summary>
+        void OnRate(StreamRate rate) { }
+
+        /// <summary>
         /// Called exactly once when the stream ends. totalSamples is the number of valid samples delivered
         /// (may be lower than the sum of OnSamples counts if the device reported fewer samples in END: the tail is padding).
         /// </summary>
         void OnCompleted(StreamEndReason reason, long totalSamples, string? error);
+    }
+
+    /// <summary>
+    /// A sink that accepts decoded RLE runs directly. In RLE mode the receiver gives runs to sinks implementing this
+    /// interface; other sinks get the runs expanded to packed samples (OnSamples).
+    /// </summary>
+    public interface IStreamRunSink : IStreamSink
+    {
+        /// <summary>
+        /// Contiguous decoded runs starting at firstSampleIndex (first-run correction applied, saturation splits merged
+        /// within the call). Adjacent runs in one call have different values, but the first run of a call may have the
+        /// same value as the last run of the previous call (a run split across packets): sinks merge it.
+        /// </summary>
+        void OnRuns(ReadOnlySpan<StreamRun> runs, long firstSampleIndex);
     }
 }

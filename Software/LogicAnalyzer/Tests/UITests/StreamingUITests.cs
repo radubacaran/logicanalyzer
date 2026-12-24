@@ -158,9 +158,54 @@ namespace UITests
             SaveScreenshot(window, "overflow");
             Assert.True(store.FilePath != store2.FilePath && !File.Exists(store.FilePath)); //previous stream released
 
+            //Change-only (RLE) stream of the sparse test pattern at a non integer divider (3 MHz → 200 MHz / 67)
+            emuDriver.OverflowAfterSeconds = null;
+            finished = false;
+            Assert.Equal(StreamError.None, await window.StartStreaming(new StreamSession { ChannelCount = 1, Frequency = 3_000_000, Source = StreamSource.Sparse, Mode = StreamMode.Rle }));
+            var rleSw = Stopwatch.StartNew();
+            await PumpUntil(window, () => rleSw.Elapsed.TotalSeconds > 1.5, 10);
+            var store3 = window.CurrentStreamStore!;
+            Assert.Equal(StreamMode.Rle, store3.Mode);
+            Assert.Equal(new StreamRate(200_000_000, 67), store3.Rate);
+            Assert.Contains("change-only", Control<TextBlock>(window, "lblStreamSettings").Text);
+            Assert.Contains("2,985,075 Hz", Control<TextBlock>(window, "lblStreamSettings").Text);
+            Assert.Contains("records/s", Control<TextBlock>(window, "lblStreamRate").Text);
+            Assert.Contains("records", Control<TextBlock>(window, "lblStreamSamples").Text);
+            Assert.True(store3.GetLiveSampleCount() >= store3.SampleCount);
+            streamView.WindowSeconds = 0.0001; //zoomed in: individual runs
+            await Pump(window, 0.1);
+            SaveScreenshot(window, "rle_streaming");
+            streamView.WindowSeconds = 2;
+            await Pump(window, 0.1);
+
+            btnStream.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await PumpUntil(window, () => finished, 10);
+            Assert.Equal(StreamEndReason.HostStop, store3.EndReason);
+            Assert.Null(store3.EndError);
+            Assert.True(store3.SampleCount > 2_000_000, $"samples {store3.SampleCount}");
+
+            //Every run of the stored stream follows the pattern
+            var checker = new SparsePatternChecker();
+            long pos = 0;
+            store3.ForEachRun(0, store3.SampleCount, (v, st, l) => { checker.CheckRuns(new[] { new StreamRun(v, l) }, pos); pos += l; });
+            checker.Finish();
+            Assert.Equal(0, checker.ErrorCount);
+
+            //Load a window of the RLE stream into the regular viewer
+            await window.LoadStreamWindow(store3, 500, 100_000);
+            await Pump(window, 0.3);
+            session = (CaptureSession)typeof(MainWindow).GetField("session", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
+            Assert.Equal(100_000, session.TotalSamples);
+            Assert.Single(session.CaptureChannels);
+            Assert.Equal(2_985_075, session.Frequency);
+            var expected = store3.GetChannelSamples(0, 500, 100_000);
+            Assert.Equal(expected, session.CaptureChannels[0].Samples);
+            SaveScreenshot(window, "rle_loaded");
+
             window.Close();
             Dispatcher.UIThread.RunJobs();
             Assert.False(File.Exists(store2.FilePath));
+            Assert.False(File.Exists(store3.FilePath));
         }
 
         [AvaloniaFact]
@@ -177,6 +222,8 @@ namespace UITests
             var accept = dlg.FindControl<Button>("btnAccept")!;
             var bw = dlg.FindControl<TextBlock>("lblBandwidth")!;
 
+            dlg.FindControl<ComboBox>("ddMode")!.SelectedIndex = 0; //raw (RLE is the default)
+            Dispatcher.UIThread.RunJobs();
             cnt.SelectedItem = 16;
             nud.Value = 500_000;
             Dispatcher.UIThread.RunJobs();
@@ -197,6 +244,62 @@ namespace UITests
             Dispatcher.UIThread.RunJobs();
             Assert.Equal(new[] { 1, 2, 4 }, ((IEnumerable<int>)cnt.ItemsSource!).ToArray());
             dlg.Close();
+        }
+
+        [AvaloniaFact]
+        public void StreamDialog_Rle_DefaultAndLimits()
+        {
+            using var drv = new StreamEmulatorDriver { EmulatedMaxBytesPerSecond = 1_000_000, EmulatedMaxFrequency = 5_000_000, EmulatedRleMaxFrequency = 16_000_000 };
+            var dlg = new StreamDialog();
+            dlg.Initialize(drv, drv.GetStreamInfo());
+            dlg.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            var mode = dlg.FindControl<ComboBox>("ddMode")!;
+            var src = dlg.FindControl<ComboBox>("ddSource")!;
+            var nud = dlg.FindControl<NumericUpDown>("nudFrequency")!;
+            var cnt = dlg.FindControl<ComboBox>("ddChannelCount")!;
+            var accept = dlg.FindControl<Button>("btnAccept")!;
+            var bw = dlg.FindControl<TextBlock>("lblBandwidth")!;
+
+            //RLE by default when supported; the limit is STREAMRLEMAXFREQ for any channel count
+            Assert.Equal(StreamMode.Rle, dlg.Mode);
+            cnt.SelectedItem = 16;
+            nud.Value = 16_000_000;
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(accept.IsEnabled);
+            Assert.Contains("250,000 edges/s", bw.Text);
+            Assert.Contains("overflow", bw.Text);
+            nud.Value = 16_000_001;
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(accept.IsEnabled);
+
+            //Counter is not offered in RLE; sparse forces one channel
+            var sources = ((IEnumerable<string>)src.ItemsSource!).ToArray();
+            Assert.DoesNotContain(sources, x => x.Contains("counter"));
+            src.SelectedItem = sources.First(x => x.Contains("sparse"));
+            nud.Value = 1_000_000;
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(new[] { 1 }, ((IEnumerable<int>)cnt.ItemsSource!).ToArray());
+            Assert.Equal(StreamSource.Sparse, dlg.Source);
+            Assert.True(accept.IsEnabled);
+
+            //Raw mode offers the counter again
+            mode.SelectedIndex = 0;
+            Dispatcher.UIThread.RunJobs();
+            Assert.Contains(((IEnumerable<string>)src.ItemsSource!), x => x.Contains("counter"));
+            Assert.Equal(StreamSource.Sparse, dlg.Source);
+            dlg.Close();
+
+            //No RLE support: raw only
+            using var old = new StreamEmulatorDriver { EmulatedRleMaxFrequency = 0 };
+            var dlg2 = new StreamDialog();
+            dlg2.Initialize(old, old.GetStreamInfo());
+            dlg2.Show();
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(StreamMode.Raw, dlg2.Mode);
+            Assert.False(dlg2.FindControl<ComboBox>("ddMode")!.IsEnabled);
+            dlg2.Close();
         }
     }
 }

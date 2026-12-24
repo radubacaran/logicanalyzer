@@ -20,7 +20,7 @@ namespace LogicAnalyzer.Dialogs
         /// <summary>Hard limit for the viewer window.</summary>
         public const int MaxLoadSamples = 20_000_000;
 
-        StreamCaptureStore? store;
+        IStreamCaptureStore? store;
 
         public long LoadStart { get; private set; }
         public int LoadCount { get; private set; }
@@ -31,6 +31,7 @@ namespace LogicAnalyzer.Dialogs
             btnClose.Click += (s, e) => Close(false);
             btnLoad.Click += BtnLoad_Click;
             btnSaveRaw.Click += async (s, e) => { if (store != null) await SaveRaw(this, store); };
+            btnExportVcd.Click += async (s, e) => { if (store != null) await ExportVcd(this, store); };
             nudStart.ValueChanged += (s, e) => UpdateWindowText();
             nudCount.ValueChanged += (s, e) => UpdateWindowText();
         }
@@ -41,19 +42,24 @@ namespace LogicAnalyzer.Dialogs
             this.FixStartupPosition();
         }
 
-        public void Initialize(StreamCaptureStore Store)
+        public void Initialize(IStreamCaptureStore Store)
         {
             store = Store;
             long total = Store.SampleCount;
-            double duration = (double)total / Store.Frequency;
+            double rate = Store.SampleRate;
+            double duration = total / rate;
 
             bool clean = Store.EndReason.IsClean() && Store.EndError == null;
-            lblStatus.Text = Store.EndReason.Describe() + (Store.EndError != null ? $" - {Store.EndError}" : "");
+            lblStatus.Text = MainWindow.DescribeEnd(Store) + (Store.EndError != null ? $" - {Store.EndError}" : "");
             brdStatus.Background = new SolidColorBrush(clean ? Color.FromRgb(0x1B, 0x80, 0x05) :
                 Store.EndReason == StreamEndReason.Overflow ? Color.FromRgb(0x9A, 0x70, 0x05) : Color.FromRgb(0xA0, 0x20, 0x20));
 
-            lblSummary.Text = $"Channels {Store.FirstChannel + 1} to {Store.FirstChannel + Store.ChannelCount} at {Store.Frequency:n0} Hz{(Store.TestPattern ? " (test pattern)" : "")}\n" +
-                $"{total:n0} samples, {duration:0.000} s, {Store.ByteCount / 1048576.0:0.0} MiB of packed data.";
+            string rateText = Store.Rate is StreamRate r ? $"{r.Hz:n3} Hz ({r.SysClockHz:n0} / {r.CyclesPerSample})" : $"{Store.Frequency:n0} Hz";
+            string source = Store.Source == StreamSource.Pins ? "" : $" ({Store.Source.ToString().ToLowerInvariant()} test source)";
+            lblSummary.Text = $"Channels {Store.FirstChannel + 1} to {Store.FirstChannel + Store.ChannelCount} at {rateText}{source}\n" +
+                (Store.Mode == StreamMode.Rle
+                    ? $"{total:n0} samples, {duration:0.000} s, change-only: {Store.RecordCount:n0} records ({Store.ByteCount / 1048576.0:0.00} MiB)."
+                    : $"{total:n0} samples, {duration:0.000} s, {Store.ByteCount / 1048576.0:0.0} MiB of packed data.");
 
             int maxCount = (int)Math.Max(1, Math.Min(total, MaxLoadSamples));
             int count = (int)Math.Max(1, Math.Min(total, DefaultLoadSamples));
@@ -62,10 +68,11 @@ namespace LogicAnalyzer.Dialogs
             nudCount.Value = count;
             nudStart.Maximum = (decimal)Math.Max(0, duration);
             //Default: the end of the stream, continuing what the live view showed
-            nudStart.Value = (decimal)((double)(total - count) / Store.Frequency);
+            nudStart.Value = (decimal)((total - count) / rate);
 
             btnLoad.IsEnabled = total > 0;
             btnSaveRaw.IsEnabled = total > 0;
+            btnExportVcd.IsEnabled = total > 0;
             UpdateWindowText();
         }
 
@@ -75,15 +82,15 @@ namespace LogicAnalyzer.Dialogs
                 return;
 
             long total = store.SampleCount;
-            long start = (long)Math.Round((double)(nudStart.Value ?? 0) * store.Frequency);
+            long start = (long)Math.Round((double)(nudStart.Value ?? 0) * store.SampleRate);
             long count = (long)(nudCount.Value ?? 0);
             start = Math.Clamp(start, 0, Math.Max(0, total - 1));
             count = Math.Clamp(count, 1, Math.Max(1, total - start));
 
-            string text = $"Samples {start:n0} to {start + count - 1:n0} ({count / (double)store.Frequency:0.000###} s).";
+            string text = $"Samples {start:n0} to {start + count - 1:n0} ({count / store.SampleRate:0.000###} s).";
 
             if (total > MaxLoadSamples)
-                text += $" The full stream is too large for the viewer: up to {MaxLoadSamples:n0} samples can be loaded at once; use Save raw to keep everything.";
+                text += $" The full stream is too large for the viewer: up to {MaxLoadSamples:n0} samples can be loaded at once; use Save raw or Export VCD to keep everything.";
 
             if (count > 5_000_000)
                 text += " Large windows use a lot of memory and make decoders slow.";
@@ -97,7 +104,7 @@ namespace LogicAnalyzer.Dialogs
                 return;
 
             long total = store.SampleCount;
-            long start = (long)Math.Round((double)(nudStart.Value ?? 0) * store.Frequency);
+            long start = (long)Math.Round((double)(nudStart.Value ?? 0) * store.SampleRate);
             start = Math.Clamp(start, 0, Math.Max(0, total - 1));
             long count = Math.Clamp((long)(nudCount.Value ?? 0), 1, Math.Min(MaxLoadSamples, Math.Max(1, total - start)));
 
@@ -106,14 +113,40 @@ namespace LogicAnalyzer.Dialogs
             Close(true);
         }
 
-        /// <summary>Asks for a file name and writes the raw packed stream (+ .json description).</summary>
-        public static async Task<bool> SaveRaw(Window owner, StreamCaptureStore store)
+        /// <summary>Asks for a file name and writes a change-only VCD of the whole stream (fast for RLE: written from the runs).</summary>
+        public static async Task<bool> ExportVcd(Window owner, IStreamCaptureStore store)
         {
             try
             {
                 var sf = new SaveFileDialog();
                 sf.Filters ??= new List<FileDialogFilter>();
-                sf.Filters.Add(new FileDialogFilter { Name = "Raw stream (packed words)", Extensions = new List<string> { "bin" } });
+                sf.Filters.Add(new FileDialogFilter { Name = "Value change dump", Extensions = new List<string> { "vcd" } });
+                sf.DefaultExtension = "vcd";
+                sf.InitialFileName = $"stream_{store.StartTime:yyyyMMdd_HHmmss}.vcd";
+                var file = await sf.ShowAsync(owner);
+
+                if (string.IsNullOrWhiteSpace(file))
+                    return false;
+
+                await Task.Run(() => StreamExport.WriteVcd(store, file));
+                await owner.ShowInfo("VCD exported", $"Exported {store.SampleCount:n0} samples to {file}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                await owner.ShowError("Error exporting VCD", ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>Asks for a file name and writes the stream in its native format (packed words or RLE records, + .json description).</summary>
+        public static async Task<bool> SaveRaw(Window owner, IStreamCaptureStore store)
+        {
+            try
+            {
+                var sf = new SaveFileDialog();
+                sf.Filters ??= new List<FileDialogFilter>();
+                sf.Filters.Add(new FileDialogFilter { Name = store.Mode == StreamMode.Rle ? "RLE stream (run records)" : "Raw stream (packed words)", Extensions = new List<string> { "bin" } });
                 sf.DefaultExtension = "bin";
                 sf.InitialFileName = $"stream_{store.StartTime:yyyyMMdd_HHmmss}.bin";
                 var file = await sf.ShowAsync(owner);

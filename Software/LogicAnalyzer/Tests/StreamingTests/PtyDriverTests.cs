@@ -13,7 +13,7 @@ namespace StreamingTests
     public class PtyDriverTests
     {
         [Flags]
-        public enum Fault { None = 0, SeqGap = 1, BadMagic = 2, OldFirmware = 4, Overflow = 8 }
+        public enum Fault { None = 0, SeqGap = 1, BadMagic = 2, OldFirmware = 4, Overflow = 8, V1Info = 16, NoRate = 32, RleKeysFirst = 64, RejectMode = 128 }
 
         /// <summary>Fake RP2040 firmware on the master side of a pty.</summary>
         sealed class FakeDevice : IDisposable
@@ -122,18 +122,35 @@ namespace StreamingTests
                     case 9:
                         if ((Faults & Fault.OldFirmware) != 0)
                             Send("ERR_UNKNOWN_MSG\n");
-                        else
+                        else if ((Faults & Fault.V1Info) != 0)
                             Send("STREAM:1\nSTREAMMAXBYTES:900000\nSTREAMMAXFREQ:8000000\nSTREAMCHANNELS:1,2,4,8,16\n");
+                        else if ((Faults & Fault.RleKeysFirst) != 0)
+                            Send("STREAM:1\nSTREAMMAXBYTES:900000\nSTREAMMAXFREQ:8000000\nSTREAMRLE:1\nSTREAMRLEMAXFREQ:16000000\nSTREAMCHANNELS:1,2,4,8,16\n");
+                        else
+                        {
+                            //v2 keys after the v1 ones, sent a bit later (worst case for the host)
+                            Send("STREAM:1\nSTREAMMAXBYTES:900000\nSTREAMMAXFREQ:8000000\nSTREAMCHANNELS:1,2,4,8,16\n");
+                            Thread.Sleep(20);
+                            Send("STREAMRLE:1\nSTREAMRLEMAXFREQ:16000000\n");
+                        }
                         break;
                     case 7:
                         if ((Faults & Fault.OldFirmware) != 0) { Send("ERR_UNKNOWN_MSG\n"); break; }
                         LastRequest = p.Skip(1).ToArray();
                         int c = p[2];
-                        if (p.Length != 8 || (c != 1 && c != 2 && c != 4 && c != 8 && c != 16)) { Send("STREAM_ERROR:PARAMS\n"); break; }
+                        if ((p.Length != 8 && p.Length != 9) || (c != 1 && c != 2 && c != 4 && c != 8 && c != 16)) { Send("STREAM_ERROR:PARAMS\n"); break; }
+                        int freq = BinaryPrimitives.ReadInt32LittleEndian(p.AsSpan(3));
+                        int source = p[7];
+                        int mode = p.Length == 9 ? p[8] : 0;
+                        if (mode > 1 || source > 3) { Send("STREAM_ERROR:PARAMS\n"); break; }
+                        if (mode == 1 && (source == 1 || (Faults & Fault.RejectMode) != 0)) { Send("STREAM_ERROR:MODE\n"); break; }
+                        if (source >= 2 && c != 1) { Send("STREAM_ERROR:PARAMS\n"); break; }
                         StreamsStarted++;
                         streaming = true;
                         stopRequested = false;
-                        streamer = new Thread(() => Stream(c)) { IsBackground = true };
+                        streamer = mode == 1
+                            ? new Thread(() => StreamRle(source, freq)) { IsBackground = true }
+                            : new Thread(() => Stream(c)) { IsBackground = true };
                         streamer.Start();
                         break;
                     default:
@@ -152,6 +169,8 @@ namespace StreamingTests
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var pending = new MemoryStream();
                 pending.Write(Encoding.ASCII.GetBytes("STREAM_STARTED\n"));
+                if ((Faults & Fault.NoRate) == 0)
+                    pending.Write(StreamReceiver.BuildRatePacket(200_000_000, (uint)(200_000_000 / Rate), seq++));
                 int packets = 0;
 
                 while (!stopRequested && !disposed)
@@ -195,6 +214,96 @@ namespace StreamingTests
                 pending.Write(StreamReceiver.BuildEndPacket(seq++, (ulong)sample, overflow ? (byte)1 : (byte)0, overflow ? StreamReceiver.FlagOverflow : (byte)0));
                 SamplesSent = sample;
                 //Back in command mode before END goes out: the host may send a command as soon as it sees END
+                streaming = false;
+                Send(pending.ToArray());
+            }
+
+            public uint CyclesPerSample;
+            public long RecordsSent;
+
+            /// <summary>RLE stream of a 1-bit pattern: 2 sparse, 3 dense, 0 slow square wave (half period 5000 samples).</summary>
+            void StreamRle(int source, int freq)
+            {
+                ushort seq = 0;
+                var rnd = new Random(7);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var pending = new MemoryStream();
+                pending.Write(Encoding.ASCII.GetBytes("STREAM_STARTED\n"));
+                CyclesPerSample = (uint)Math.Max(1, Math.Round(200_000_000.0 / freq));
+                double rate = 200_000_000.0 / CyclesPerSample;
+                pending.Write(StreamReceiver.BuildRatePacket(200_000_000, CyclesPerSample, seq++));
+
+                long k = 0, runStart = 0;
+                long RunLen(long i) => source == 2 ? (i % 64) + 1 : source == 3 ? 1 : 5000;
+                var records = new List<uint>();
+                bool first = true;
+                long covered = 0;
+                int packets = 0;
+
+                void Add(uint value, long len)
+                {
+                    if (first)
+                    {
+                        first = false;
+                        if (value != 0) records.Add(StreamReceiver.EncodeRecord(0, 1, 1));
+                        else len++;
+                    }
+                    records.Add(StreamReceiver.EncodeRecord(value, len, 1));
+                }
+
+                void Flush()
+                {
+                    for (int i = 0; i < records.Count; i += 1024)
+                    {
+                        var chunk = records.Skip(i).Take(1024).ToArray();
+                        packets++;
+                        var pkt = StreamReceiver.BuildRlePacket(seq++, chunk);
+                        pending.Write(pkt);
+                        RecordsSent += chunk.Length;
+                    }
+                    records.Clear();
+                }
+
+                bool overflow = false;
+                while (!stopRequested && !disposed)
+                {
+                    long target = (long)(sw.Elapsed.TotalSeconds * rate);
+                    while (runStart + RunLen(k) <= target)
+                    {
+                        long len = RunLen(k);
+                        Add((uint)(k & 1), len);
+                        covered += len;
+                        runStart += len;
+                        k++;
+                    }
+                    Flush();
+                    if ((Faults & Fault.Overflow) != 0 && packets >= 30) { overflow = true; break; }
+
+                    var bytes = pending.ToArray();
+                    pending.SetLength(0);
+                    int pos = 0;
+                    while (pos < bytes.Length)
+                    {
+                        int n = Math.Min(bytes.Length - pos, 1 + rnd.Next(3000));
+                        Send(bytes.AsSpan(pos, n).ToArray());
+                        pos += n;
+                    }
+                    Thread.Sleep(2);
+                }
+
+                if (!overflow)
+                {
+                    long target = Math.Max(runStart, (long)(sw.Elapsed.TotalSeconds * rate));
+                    long len = Math.Min(target - runStart, RunLen(k) - 1);
+                    if (len > 0 || first)
+                    {
+                        Add((uint)(k & 1), len);
+                        covered += len;
+                    }
+                    Flush();
+                }
+                pending.Write(StreamReceiver.BuildEndPacket(seq++, (ulong)covered, overflow ? (byte)1 : (byte)0, overflow ? StreamReceiver.FlagOverflow : (byte)0));
+                SamplesSent = covered;
                 streaming = false;
                 Send(pending.ToArray());
             }
@@ -249,11 +358,14 @@ namespace StreamingTests
             Assert.Equal(900000, info.MaxBytesPerSecond);
             Assert.Equal(8000000, info.MaxFrequency);
             Assert.Equal(new[] { 1, 2, 4, 8, 16 }, info.ChannelCounts);
+            Assert.True(info.RleSupported);
+            Assert.Equal(16_000_000, info.RleMaxFrequency);
 
             var s = new StreamSession { FirstChannel = 2, ChannelCount = 8, Frequency = 400_000, TestPattern = true };
             var (reason, total, error, checker) = RunStream(drv, s, 1500);
 
-            Assert.Equal(new byte[] { 2, 8, 0x80, 0x1A, 0x06, 0x00, 1 }, dev.LastRequest);
+            Assert.Equal(new byte[] { 2, 8, 0x80, 0x1A, 0x06, 0x00, 1, 0 }, dev.LastRequest);
+            Assert.Equal(new StreamRate(200_000_000, 500), drv.LastStreamRate);
             Assert.Equal(StreamEndReason.HostStop, reason);
             Assert.Null(error);
             Assert.Equal(dev.SamplesSent, total);
@@ -315,6 +427,112 @@ namespace StreamingTests
             using var drv = new LogicAnalyzerDriver(dev.SlavePath);
             Assert.False(drv.GetStreamInfo().Supported);
             Assert.Equal(StreamError.NotSupported, drv.StartStream(new StreamSession { ChannelCount = 8, Frequency = 1000 }, new RecordingSink()));
+            Assert.True(drv.Blink());
+        }
+
+        static (IStreamCaptureStore store, StreamPatternChecker? checker) RunRle(LogicAnalyzerDriver drv, StreamSession s, int runMs, bool stop = true)
+        {
+            var store = StreamStoreFactory.Create(s);
+            var checker = StreamPatternChecker.Create(s);
+            var done = new ManualResetEventSlim();
+            store.Completed += (o, e) => done.Set();
+            Assert.Equal(StreamError.None, drv.StartStream(s, new StreamCheckingSink(store, checker)));
+            Thread.Sleep(runMs);
+            if (stop)
+                drv.StopStream();
+            Assert.True(done.Wait(15000), "stream did not complete");
+            Assert.False(drv.IsStreaming);
+            return (store, checker);
+        }
+
+        [Theory]
+        [InlineData(StreamSource.Sparse, 2_000_000)]
+        [InlineData(StreamSource.Dense, 100_000)]
+        public void RealDriver_OverPty_RleTestPatterns_CheckedExactly(StreamSource source, int freq)
+        {
+            if (!IsLinux) return;
+
+            using var dev = new FakeDevice();
+            using var drv = new LogicAnalyzerDriver(dev.SlavePath);
+            var s = new StreamSession { FirstChannel = 0, ChannelCount = 1, Frequency = freq, Source = source, Mode = StreamMode.Rle };
+            var (store, checker) = RunRle(drv, s, 1000);
+            using var _ = store;
+
+            Assert.Equal(new byte[] { 0, 1, (byte)freq, (byte)(freq >> 8), (byte)(freq >> 16), 0, (byte)source, 1 }, dev.LastRequest);
+            Assert.Equal(StreamEndReason.HostStop, store.EndReason);
+            Assert.Null(store.EndError);
+            Assert.Equal(new StreamRate(200_000_000, dev.CyclesPerSample), store.Rate);
+            Assert.Equal(dev.SamplesSent, store.SampleCount);
+            Assert.True(store.SampleCount > freq / 2, $"samples {store.SampleCount}");
+            Assert.Equal(0, checker!.ErrorCount);
+            Assert.Equal(store.SampleCount, checker.CheckedSamples);
+            Assert.InRange(store.RecordCount, dev.RecordsSent - 1, dev.RecordsSent); //the virtual-sample record may be dropped
+            Assert.True(drv.Blink());
+        }
+
+        [Fact]
+        public void RealDriver_OverPty_RleOverflow_Reported()
+        {
+            if (!IsLinux) return;
+
+            using var dev = new FakeDevice { Faults = Fault.Overflow };
+            using var drv = new LogicAnalyzerDriver(dev.SlavePath);
+            var (store, checker) = RunRle(drv, new StreamSession { ChannelCount = 1, Frequency = 1_000_000, Source = StreamSource.Dense, Mode = StreamMode.Rle }, 0, stop: false);
+            using var _ = store;
+            Assert.Equal(StreamEndReason.Overflow, store.EndReason);
+            Assert.Equal(dev.SamplesSent, store.SampleCount);
+            Assert.Equal(0, checker!.ErrorCount);
+            Assert.True(drv.Blink());
+        }
+
+        [Fact]
+        public void RealDriver_OverPty_MissingRate_IsProtocolError_AndRecovers()
+        {
+            if (!IsLinux) return;
+
+            using var dev = new FakeDevice { Faults = Fault.NoRate };
+            using var drv = new LogicAnalyzerDriver(dev.SlavePath);
+            var (reason, total, error, _) = RunStream(drv, new StreamSession { ChannelCount = 8, Frequency = 400_000, TestPattern = true }, 0, stop: false);
+            Assert.Equal(StreamEndReason.ProtocolError, reason);
+            Assert.Contains("RATE", error);
+            Assert.Equal(0, total);
+            dev.Faults = Fault.None;
+            Assert.True(drv.Blink());
+        }
+
+        [Theory]
+        [InlineData(Fault.V1Info, false)]
+        [InlineData(Fault.RleKeysFirst, true)]
+        [InlineData(Fault.None, true)]
+        public void RealDriver_OverPty_StreamInfo_V1AndV2Keys(Fault fault, bool rle)
+        {
+            if (!IsLinux) return;
+
+            using var dev = new FakeDevice { Faults = fault };
+            using var drv = new LogicAnalyzerDriver(dev.SlavePath);
+            var info = drv.GetStreamInfo();
+            Assert.True(info.Supported);
+            Assert.Equal(rle, info.RleSupported);
+            Assert.Equal(rle ? 16_000_000 : 0, info.RleMaxFrequency);
+            Assert.Equal(rle ? 16_000_000 : 0, info.GetMaxFrequency(16, StreamMode.Rle));
+            //No leftover lines in the command channel
+            Assert.True(drv.Blink());
+            Assert.True(drv.Blink());
+            if (!rle)
+                Assert.Equal(StreamError.BadMode, drv.StartStream(new StreamSession { ChannelCount = 1, Frequency = 1000, Mode = StreamMode.Rle }, new RunRecordingSink()));
+        }
+
+        [Fact]
+        public void RealDriver_OverPty_ModeRejected_IsBadMode()
+        {
+            if (!IsLinux) return;
+
+            using var dev = new FakeDevice { Faults = Fault.RejectMode };
+            using var drv = new LogicAnalyzerDriver(dev.SlavePath);
+            Assert.Equal(StreamError.BadMode, drv.StartStream(new StreamSession { ChannelCount = 8, Frequency = 1000, Mode = StreamMode.Rle }, new RunRecordingSink()));
+            //Host-side: counter source is raw only, sparse needs one channel
+            Assert.Equal(StreamError.BadParams, drv.StartStream(new StreamSession { ChannelCount = 1, Frequency = 1000, Source = StreamSource.Counter, Mode = StreamMode.Rle }, new RunRecordingSink()));
+            Assert.Equal(StreamError.BadParams, drv.StartStream(new StreamSession { ChannelCount = 4, Frequency = 1000, Source = StreamSource.Sparse }, new RunRecordingSink()));
             Assert.True(drv.Blink());
         }
 

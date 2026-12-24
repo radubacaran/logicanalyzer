@@ -71,7 +71,18 @@ namespace SharedDriver
                 Session.FirstChannel > 255)
                 return StreamError.BadParams;
 
-            if (Session.Frequency <= 0 || Session.Frequency > Info.GetMaxFrequency(Session.ChannelCount))
+            if (Session.Mode == StreamMode.Rle && !Info.RleSupported)
+                return StreamError.BadMode;
+
+            //Counter: raw only. Sparse/dense patterns: one channel (GPIO0, firstChannel ignored)
+            if (Session.Source == StreamSource.Counter && Session.Mode != StreamMode.Raw)
+                return StreamError.BadParams;
+            if ((Session.Source == StreamSource.Sparse || Session.Source == StreamSource.Dense) && Session.ChannelCount != 1)
+                return StreamError.BadParams;
+            if (Session.Source < StreamSource.Pins || Session.Source > StreamSource.Dense || Session.Mode < StreamMode.Raw || Session.Mode > StreamMode.Rle)
+                return StreamError.BadParams;
+
+            if (Session.Frequency <= 0 || Session.Frequency > Info.GetMaxFrequency(Session.ChannelCount, Session.Mode))
                 return StreamError.BadFrequency;
 
             return StreamError.None;
