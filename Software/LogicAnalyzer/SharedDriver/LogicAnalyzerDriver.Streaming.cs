@@ -19,6 +19,8 @@ namespace SharedDriver
         const int StreamReadBufferSize = 256 * 1024;
         const int StreamReadTimeoutMs = 200;
         const int StreamEndTimeoutMs = 5000;
+        /// <summary>After the v1 keys, how long to wait for the optional v2 keys (STREAMRLE...) of STREAM_INFO.</summary>
+        const int StreamInfoExtraKeysMs = 150;
 
         static Regex regStreamKeyValue = new Regex("^([A-Z]+):(.*)$");
 
@@ -31,6 +33,10 @@ namespace SharedDriver
         readonly object streamLock = new object();
 
         public override bool IsStreaming { get { return streaming; } }
+
+        /// <summary>Exact rate of the current/last stream (RATE packet), null before it arrives.</summary>
+        public StreamRate? LastStreamRate => lastReceiver?.Rate;
+        StreamReceiver? lastReceiver;
 
         public override StreamInfo GetStreamInfo()
         {
@@ -45,7 +51,7 @@ namespace SharedDriver
 
             lock (streamLock)
             {
-                bool gotStream = false, gotBytes = false, gotFreq = false, gotChannels = false;
+                bool gotStream = false, gotBytes = false, gotFreq = false, gotChannels = false, gotRle = false, gotRleFreq = false;
                 var info = new StreamInfo { Supported = false, ChannelCounts = new[] { 1, 2, 4, 8, 16 } };
                 bool clean = true;
 
@@ -58,9 +64,29 @@ namespace SharedDriver
 
                     baseStream.ReadTimeout = 2000;
 
-                    for (int line = 0; line < 8 && !(gotStream && gotBytes && gotFreq && gotChannels); line++)
+                    bool waitingExtra = false;
+
+                    for (int line = 0; line < 12 && !(gotStream && gotBytes && gotFreq && gotChannels && gotRle && gotRleFreq); line++)
                     {
-                        var response = readResponse.ReadLine()?.Trim();
+                        //The v1 keys are mandatory; the v2 keys may follow in any order (or not at all on v1 firmware):
+                        //once the v1 keys are in, wait briefly for more lines.
+                        if (!waitingExtra && gotStream && gotBytes && gotFreq && gotChannels)
+                        {
+                            waitingExtra = true;
+                            baseStream.ReadTimeout = StreamInfoExtraKeysMs;
+                        }
+
+                        string? response;
+                        try
+                        {
+                            response = readResponse.ReadLine()?.Trim();
+                        }
+                        catch (TimeoutException) when (waitingExtra)
+                        {
+                            //v1 firmware: no more keys. The reader may hold a partial state after a timeout: recreate it.
+                            RecreateReaders();
+                            break;
+                        }
 
                         if (response == null)
                         {
@@ -98,6 +124,14 @@ namespace SharedDriver
                                 gotFreq = int.TryParse(value, out int maxFreq);
                                 info.MaxFrequency = maxFreq;
                                 break;
+                            case "STREAMRLE":
+                                gotRle = true;
+                                info.RleSupported = value == "1";
+                                break;
+                            case "STREAMRLEMAXFREQ":
+                                gotRleFreq = int.TryParse(value, out int rleFreq);
+                                info.RleMaxFrequency = rleFreq;
+                                break;
                             case "STREAMCHANNELS":
                                 var counts = value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                                     .Select(v => int.TryParse(v, out int c) ? c : 0)
@@ -127,6 +161,9 @@ namespace SharedDriver
 
                 if (!gotStream || !info.Supported || !gotBytes || !gotFreq || info.MaxBytesPerSecond <= 0 || info.MaxFrequency <= 0)
                     info = StreamInfo.Unsupported;
+
+                if (info.RleSupported && info.RleMaxFrequency <= 0)
+                    info.RleSupported = false;
 
                 //Only cache definitive answers
                 if (gotStream)
@@ -182,7 +219,8 @@ namespace SharedDriver
                     streaming = true;
                     streamStopRequested = false;
 
-                    var receiver = new StreamReceiver(Session.ChannelCount, Sink);
+                    var receiver = new StreamReceiver(Session.ChannelCount, Session.Mode, Sink);
+                    lastReceiver = receiver;
                     var stream = baseStream;
 
                     streamThread = new Thread(() => StreamReadLoop(stream, receiver))
@@ -206,6 +244,7 @@ namespace SharedDriver
                     case "STREAM_ERROR:FREQ": return StreamError.BadFrequency;
                     case "STREAM_ERROR:WIFI": return StreamError.WiFi;
                     case "STREAM_ERROR:BUSY": return StreamError.Busy;
+                    case "STREAM_ERROR:MODE": return StreamError.BadMode;
                     case "ERR_UNKNOWN_MSG": return StreamError.NotSupported;
                     default: return StreamError.HardwareError;
                 }
@@ -227,14 +266,15 @@ namespace SharedDriver
             return true;
         }
 
-        /// <summary>STREAM_REQUEST, packed little-endian: u8 firstChannel; u8 channelCount; u32 frequency; u8 source.</summary>
+        /// <summary>STREAM_REQUEST (v2, 8 bytes), packed little-endian: u8 firstChannel; u8 channelCount; u32 frequency; u8 source; u8 mode.</summary>
         internal static byte[] BuildStreamRequest(StreamSession Session)
         {
-            byte[] req = new byte[7];
+            byte[] req = new byte[8];
             req[0] = (byte)Session.FirstChannel;
             req[1] = (byte)Session.ChannelCount;
             System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(req.AsSpan(2), (uint)Session.Frequency);
-            req[6] = Session.TestPattern ? (byte)1 : (byte)0;
+            req[6] = (byte)Session.Source;
+            req[7] = (byte)Session.Mode;
             return req;
         }
 

@@ -7,18 +7,13 @@ namespace SharedDriver
     /// Verifies the test source (STREAM_START source = 1): every sample must be the previous one + 1, truncated to
     /// channelCount bits. The start value is taken from the first sample (the spec doesn't require the counter to start at 0).
     /// </summary>
-    public sealed class CounterPatternChecker
+    public sealed class CounterPatternChecker : StreamPatternChecker
     {
         readonly int channelCount;
         readonly int samplesPerWord;
         readonly uint mask;
         uint expected;
         bool started;
-
-        public long CheckedSamples { get; private set; }
-        public long ErrorCount { get; private set; }
-        public long FirstErrorIndex { get; private set; } = -1;
-        public string? FirstError { get; private set; }
 
         public CounterPatternChecker(int ChannelCount)
         {
@@ -31,7 +26,7 @@ namespace SharedDriver
         }
 
         /// <summary>Checks a block of packed words (as delivered to IStreamSink.OnSamples).</summary>
-        public void Check(ReadOnlySpan<byte> packedWords, long firstSampleIndex, int sampleCount)
+        public override void Check(ReadOnlySpan<byte> packedWords, long firstSampleIndex, int sampleCount)
         {
             if (firstSampleIndex != CheckedSamples)
             {
@@ -70,14 +65,34 @@ namespace SharedDriver
             CheckedSamples = firstSampleIndex + sampleCount;
         }
 
-        void Error(long index, string message)
+        /// <summary>Runs (RLE): with the counter every sample differs from the previous one, so every run has length 1.</summary>
+        public override void CheckRuns(ReadOnlySpan<StreamRun> runs, long firstSampleIndex)
         {
-            ErrorCount++;
-            if (FirstErrorIndex < 0)
+            if (firstSampleIndex != CheckedSamples)
             {
-                FirstErrorIndex = index;
-                FirstError = message;
+                Error(firstSampleIndex, $"non contiguous block: expected index {CheckedSamples}, got {firstSampleIndex}");
+                CheckedSamples = firstSampleIndex;
             }
+
+            long index = firstSampleIndex;
+            foreach (var run in runs)
+            {
+                if (!started)
+                {
+                    started = true;
+                    expected = run.Value;
+                }
+                if (run.Value != expected)
+                {
+                    Error(index, $"sample {index}: expected 0x{expected:X}, got 0x{run.Value:X}");
+                    expected = run.Value;
+                }
+                if (run.Length != 1 && mask != 0)
+                    Error(index, $"sample {index}: value 0x{run.Value:X} repeated {run.Length} times");
+                expected = (expected + (uint)run.Length) & mask;
+                index += run.Length;
+            }
+            CheckedSamples = index;
         }
     }
 }
