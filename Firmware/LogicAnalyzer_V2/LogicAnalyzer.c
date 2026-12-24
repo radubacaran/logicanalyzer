@@ -444,10 +444,10 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             sendResponse(msg, fromWiFi);
                             sprintf(msg, "STREAMMAXFREQ:%d\n", STREAM_MAX_FREQ);
                             sendResponse(msg, fromWiFi);
-                            sendResponse("STREAMCHANNELS:1,2,4,8,16\n", fromWiFi);
                             sendResponse("STREAMRLE:1\n", fromWiFi);
                             sprintf(msg, "STREAMRLEMAXFREQ:%lu\n", (unsigned long)StreamRleMaxFreq());
                             sendResponse(msg, fromWiFi);
+                            sendResponse("STREAMCHANNELS:1,2,4,8,16\n", fromWiFi);
                         }
                         break;
 

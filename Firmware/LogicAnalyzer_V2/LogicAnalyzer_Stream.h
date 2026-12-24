@@ -15,9 +15,12 @@
 //Lowest sample rate reachable with the PIO divider (sys / (32 * 65535) ~= 95 Hz)
 #define STREAM_MIN_FREQ 100
 
+//RLE mode is limited by records/s, not samples/s: 177500 records/s (710 KB/s) sustained for 60 s, 180000
+//overflowed (Pico W, dense test pattern). The sparse test pattern (32.5 samples per run on average) therefore
+//sustains ~5.5 MS/s; at the 22.2 MS/s maximum it overflows cleanly after the ring fills.
 //Cycles per sample of the RLE program (every path of the program takes exactly T cycles, T >= this)
 #if PICO_RP2350
-    #define STREAM_RLE_MIN_T 8
+    #define STREAM_RLE_MIN_T 8 //UNTESTED on hardware (uses MOV y, PINS masked by IN_COUNT)
 #else
     #define STREAM_RLE_MIN_T 9
 #endif
