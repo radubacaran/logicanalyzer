@@ -1,0 +1,16 @@
+{
+  "Mode": "Rle",
+  "FirstChannel": 0,
+  "ChannelCount": 16,
+  "Frequency": 2000000,
+  "SysClockHz": 200000000,
+  "CyclesPerSample": 100,
+  "SampleRate": 2000000,
+  "TotalSamples": 80110602,
+  "RecordCount": 1945,
+  "Source": "Pins",
+  "TestPattern": false,
+  "StartTime": "2026-12-24T16:17:25.4062311+02:00",
+  "EndReason": "HostStop",
+  "Format": "RLE: little-endian 32-bit records, one per run: value = w \u0026 ((1 \u003C\u003C ChannelCount) - 1) (bit k = channel FirstChannel\u002Bk, 0-based, channel 0 = GPIO2), length = (w \u003E\u003E ChannelCount) \u002B 1 samples. Runs are contiguous from sample 0 (the device\u0027s virtual first sample is already removed); a run longer than 2^(32-ChannelCount) samples is split into consecutive records with the same value. Sum of lengths = TotalSamples. Sample rate = SysClockHz / CyclesPerSample."
+}
