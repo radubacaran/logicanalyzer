@@ -67,6 +67,7 @@ namespace LogicAnalyzer
             btnRepeat.Click += btnRepeat_Click;
             btnCapture.Click += btnCapture_Click;
             btnAbort.Click += btnAbort_Click;
+            InitializeStreaming();
 
             sampleMarker.RegionCreated += sampleMarker_RegionCreated;
             sampleMarker.RegionDeleted += sampleMarker_RegionDeleted;
@@ -126,6 +127,8 @@ namespace LogicAnalyzer
 
             this.Closed += (o, e) => 
             {
+                ShutdownStreaming();
+
                 if(decoderProvider != null)
                     decoderProvider.Dispose();
             };
@@ -1062,6 +1065,9 @@ namespace LogicAnalyzer
                         case "Multidevice":
                             driver = await BeginMultidevice();
                             break;
+                        case StreamEmulatorPortName:
+                            driver = new StreamEmulatorDriver();
+                            break;
                         default:
                             driver = await BeginSerial(port.Port);
                             break;
@@ -1092,14 +1098,17 @@ namespace LogicAnalyzer
                     mnuSettings.IsEnabled = driver.DriverType == AnalyzerDriverType.Serial && (driver.DeviceVersion?.Contains("WIFI") ?? false);
                     tmrPower.Change(30000, Timeout.Infinite);
                     driver.CaptureCompleted += Driver_CaptureCompleted;
+                    await UpdateStreamAvailability();
                 }
 
                 
             }
             else
             {
+                StopStreamingForDisconnect();
                 driver.Dispose();
                 driver = null;
+                btnStream.IsEnabled = false;
                 lblConnectedDevice.Text = "< None >";
                 ddPorts.IsEnabled = true;
                 btnRefresh.IsEnabled = true;
@@ -1310,6 +1319,9 @@ namespace LogicAnalyzer
             portItems.Add(new PortItem { Port = "Network", Icon = "" });
             portItems.Add(new PortItem { Port = "Multidevice", Icon = "" });
 
+            if (StreamEmulatorEnabled)
+                portItems.Add(new PortItem { Port = StreamEmulatorPortName, Icon = "" });
+
             ddPorts.ItemsSource = null;
             ddPorts.ItemsSource = portItems.ToArray();
 
@@ -1367,6 +1379,12 @@ namespace LogicAnalyzer
 
         private void btnAbort_Click(object? sender, RoutedEventArgs e)
         {
+            if (IsStreamRunning)
+            {
+                StopStreaming();
+                return;
+            }
+
             driver?.StopCapture();
             btnCapture.IsEnabled = true;
             btnRepeat.IsEnabled = true;

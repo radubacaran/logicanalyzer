@@ -15,6 +15,7 @@
           <MenuItem Header="_Open..." Name="mnuOpen"/>
           <MenuItem Header="_Save..." Name="mnuSave" IsEnabled="False"/>
           <MenuItem Header="E_xport..." Name="mnuExport" IsEnabled="False"/>
+          <MenuItem Header="Last s_tream (load window / save raw)..." Name="mnuStreamResult" IsEnabled="False"/>
           <Separator/>
           <MenuItem Header="_Exit" Name="mnuExit"/>
         </MenuItem>
@@ -51,10 +52,11 @@
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Stretch" Grid.Column="1" Margin="0,0,10,0">
         <Button Name="btnRepeat" IsEnabled="False" Margin="10,0,10,0">Repeat last capture</Button>
         <Button Name="btnCapture" IsEnabled="False">Capture</Button>
+        <Button Name="btnStream" IsEnabled="False" Margin="10,0,0,0" ToolTip.Tip="Continuous streaming (requires streaming capable firmware, USB only)">Stream</Button>
         <Button Name="btnAbort" IsEnabled="False" Margin="10,0,0,0">Abort</Button>
       </StackPanel>
     </Grid>
-    <Grid DockPanel.Dock="Top" Height="32" ColumnDefinitions="150,10*,340" Background="#50808080">
+    <Grid DockPanel.Dock="Top" Height="32" ColumnDefinitions="150,10*,340" Background="#50808080" Name="grdMarker">
       <Grid ColumnDefinitions="32,*">
         <TextBlock PointerPressed="Visibility_PointerPressed" Margin="5,0,0,0" VerticalAlignment="Center" FontFamily="avares://LogicAnalyzer/Assets/Fonts#Font Awesome 6 Free"></TextBlock>
         <TextBlock Grid.Column="1" VerticalAlignment="Center" HorizontalAlignment="Left" TextAlignment="Center" Foreground="LightGray">
@@ -68,7 +70,22 @@
     <ScrollBar VerticalAlignment="Bottom" HorizontalAlignment="Stretch" Orientation="Horizontal" DockPanel.Dock="Bottom" Name="scrSamplePos" AllowAutoHide="False"></ScrollBar>
     <controls:SamplePreviewer IsVisible="False" VerticalAlignment="Bottom" HorizontalAlignment="Stretch" Height="144" ZIndex="1000" Name="samplePreviewer" DockPanel.Dock="Bottom" Margin="0,-144,0,0"></controls:SamplePreviewer>
         
-    <Grid VerticalAlignment="Stretch" HorizontalAlignment="Stretch" RowDefinitions="Auto,*" ColumnDefinitions="*,340" DockPanel.Dock="Bottom" Name="grdContent">
+    <Panel DockPanel.Dock="Bottom">
+    <Grid Name="pnlStream" IsVisible="False" RowDefinitions="Auto,Auto,*" Background="#202020">
+      <Border Grid.Row="0" Name="brdStreamBanner" IsVisible="False" Background="#A02020" Padding="10,4">
+        <TextBlock Name="lblStreamBanner" TextWrapping="Wrap"></TextBlock>
+      </Border>
+      <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="10,6,10,6" Spacing="24">
+        <TextBlock Name="lblStreamState" Foreground="#40E040" FontWeight="Bold">Streaming</TextBlock>
+        <TextBlock Name="lblStreamElapsed">0.0 s</TextBlock>
+        <TextBlock Name="lblStreamSamples">0 samples</TextBlock>
+        <TextBlock Name="lblStreamRate"></TextBlock>
+        <TextBlock Name="lblStreamSettings" Foreground="LightGray"></TextBlock>
+        <TextBlock Foreground="Gray">Mouse wheel: time window</TextBlock>
+      </StackPanel>
+      <controls:StreamLiveView Grid.Row="2" Name="streamView" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"></controls:StreamLiveView>
+    </Grid>
+    <Grid VerticalAlignment="Stretch" HorizontalAlignment="Stretch" RowDefinitions="Auto,*" ColumnDefinitions="*,340" Name="grdContent">
       <controls:AnnotationViewer Name="annotationsViewer" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Grid.Row="0"></controls:AnnotationViewer>
       <ScrollViewer VerticalAlignment="Stretch" HorizontalAlignment="Stretch" Grid.Row="1">
         <Grid ColumnDefinitions="150,*" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
@@ -152,5 +169,6 @@
         </StackPanel>
       </Grid>
     </Grid>
+    </Panel>
   </DockPanel>
 </Window>
