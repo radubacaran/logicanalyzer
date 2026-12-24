@@ -68,4 +68,10 @@
     </ItemGroup>
     <Copy SourceFiles="@(Decoders)" DestinationFolder="$(PublishDir)decoders\%(RecursiveDir)" />
   </Target>
+  <Target Name="CopyDecodersToOutput" AfterTargets="Build">
+    <ItemGroup>
+      <BuildDecoders Include="..\..\decoders\**\*.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(BuildDecoders)" DestinationFolder="$(OutDir)decoders\%(RecursiveDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>
