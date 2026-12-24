@@ -102,6 +102,11 @@ namespace SigrokDecoderBridge
                     dynamic sys = Py.Import("sys");
                     sys.path.append(DecoderPath);
 
+                    // Release the GIL taken by Initialize(): every later Python call
+                    // takes it with Py.GIL(). Holding it here made pythonnet's
+                    // shutdown at process exit wait forever, so the app never closed.
+                    PythonEngine.BeginAllowThreads();
+
                     initialized = true;
 
                     Log($"Python initialization completed.");
