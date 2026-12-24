@@ -121,6 +121,7 @@ def main():
     ap.add_argument("--info", action="store_true", help="only query STREAM_INFO")
     ap.add_argument("--expect-reason", type=int, default=0)
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--split-stop", action="store_true", help="send the stop frame in two writes 1 ms apart")
     a = ap.parse_args()
 
     port = a.port or find_port()
@@ -166,7 +167,14 @@ def main():
     while end_info is None:
         now = time.time()
         if not stop_sent and now - t_start >= a.duration:
-            ser.write(frame(bytes([8])))
+            if a.split_stop:
+                f8 = frame(bytes([8]))
+                ser.write(f8[:1])
+                ser.flush()
+                time.sleep(0.001)
+                ser.write(f8[1:])
+            else:
+                ser.write(frame(bytes([8])))
             stop_sent = True
             deadline_after_stop = now + 5
         if deadline_after_stop and now > deadline_after_stop:

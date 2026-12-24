@@ -216,7 +216,13 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
         if(bufferPos == 1 && messageBuffer[0] != 0x55)
             bufferPos = 0;
         else if(bufferPos == 2 && messageBuffer[1] != 0xAA) //If we have stored the second byte and it is not 0xAA restart reception
-            bufferPos = 0;
+        {
+            //A stray 0x55 followed by a real frame start: keep this byte as the new first byte
+            if(messageBuffer[1] == 0x55)
+                bufferPos = 1;
+            else
+                bufferPos = 0;
+        }
         else if(bufferPos >= 256) //Have we overflowed the buffer? then inform to the host and restart reception
         {
             sendResponse("ERR_MSG_OVERFLOW\n", fromWiFi);

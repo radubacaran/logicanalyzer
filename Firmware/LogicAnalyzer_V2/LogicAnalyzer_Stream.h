@@ -4,10 +4,14 @@
 
 //Continuous USB streaming (see docs/STREAMING_PROTOCOL.md)
 
-//Sustained payload throughput measured on a Pico W (USB full speed) with ~15% margin
-#define STREAM_MAX_BYTES 850000
-//Highest accepted sample rate (1 channel at STREAM_MAX_BYTES)
+//Sustained payload throughput: 710000 B/s measured on a Pico W (WiFi build, USB full speed behind hubs,
+//60 s runs with zero errors at every channel count; 720000 B/s overflowed). Reported with ~15% margin.
+#define STREAM_MAX_BYTES 600000
+//Highest sustainable sample rate reported to the host (1 channel at STREAM_MAX_BYTES)
 #define STREAM_MAX_FREQ (STREAM_MAX_BYTES * 8)
+//Highest sample rate accepted (above STREAM_MAX_FREQ the stream ends with an overflow once the ring fills;
+//faster host links may sustain more than the reported value)
+#define STREAM_HARD_MAX_FREQ 20000000
 //Lowest sample rate reachable with the PIO divider (sys / (32 * 65536) ~= 95 Hz)
 #define STREAM_MIN_FREQ 100
 

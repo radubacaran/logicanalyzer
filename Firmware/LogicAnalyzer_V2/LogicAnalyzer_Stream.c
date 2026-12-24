@@ -29,7 +29,7 @@ extern const uint8_t pinMap[];
 //Stop sampling when the unsent data comes this close to the ring size (keeps all ring data valid)
 #define OVERFLOW_GUARD 8192
 //Low rate: flush a partial packet when data has waited this long
-#define FLUSH_INTERVAL_US 10000
+#define FLUSH_INTERVAL_US 20000
 
 #define PKT_DATA 1
 #define PKT_END 2
@@ -169,7 +169,7 @@ STREAM_RESULT StreamPrepare(const STREAM_REQUEST* request)
     if(pinMap[first + count - 1] - pinMap[first] != count - 1)
         return STREAM_ERR_PARAMS;
 
-    if(freq < STREAM_MIN_FREQ || freq > STREAM_MAX_FREQ)
+    if(freq < STREAM_MIN_FREQ || freq > STREAM_HARD_MAX_FREQ)
         return STREAM_ERR_FREQ;
 
     //Choose cycles per sample (3..32) and an 8.8 divider that best match the requested rate
@@ -423,6 +423,10 @@ void StreamRun(void (*idleHook)(void))
         if(hostGone)
             break;
 
+        //Any further bytes (rest of the stop frame) are swallowed here, never parsed as a command
+        if(stopping)
+            discard_input();
+
         uint64_t p = produced_bytes(stopping);
 
         if(p - sent > RING_SIZE)
@@ -482,6 +486,19 @@ void StreamRun(void (*idleHook)(void))
 
     if(!hostGone)
     {
+        //Give the remainder of a split stop frame a moment to arrive and drop it before END: the host sends
+        //its next command as soon as END arrives, that one must reach the command parser intact
+        if(stopping && reason == END_HOST_STOP)
+        {
+            uint64_t t0 = time_us_64();
+
+            while(time_us_64() - t0 < 3000)
+            {
+                tud_task();
+                discard_input();
+            }
+        }
+
         put_header(PKT_END, overflow ? 1 : 0, 12);
         memcpy(packet + HEADER_SIZE, &totalSamples, 8);
         packet[HEADER_SIZE + 8] = reason;
@@ -502,9 +519,10 @@ void StreamRun(void (*idleHook)(void))
         }
     }
     else
+    {
         tud_cdc_write_clear();
-
-    discard_input();
+        discard_input();
+    }
 
     for(uint irq = FIRST_USER_IRQ; irq < FIRST_USER_IRQ + NUM_USER_IRQS; irq++)
         if(userIrqMask & (1u << (irq - FIRST_USER_IRQ)))
