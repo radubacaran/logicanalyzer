@@ -52,7 +52,9 @@ namespace LogicAnalyzer
             mnuStreamResult.Click += MnuStreamResult_Click;
 
             //~30 fps: redraw the live view only, cheap stats update a few times per second
-            streamTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(33), DispatcherPriority.Background, StreamTimer_Tick);
+            //(the callback constructor would start the timer right away)
+            streamTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(33) };
+            streamTimer.Tick += StreamTimer_Tick;
         }
 
         async Task UpdateStreamAvailability()
