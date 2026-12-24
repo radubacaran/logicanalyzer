@@ -401,12 +401,14 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             sendResponse("STREAM_ERROR:WIFI\n", fromWiFi);
                         else if(capturing || streamPending)
                             sendResponse("STREAM_ERROR:BUSY\n", fromWiFi);
-                        else if(dest < 3 + (int)sizeof(STREAM_REQUEST) + 2)
+                        else if(dest < 3 + (int)sizeof(STREAM_REQUEST) - 1 + 2) //v1 requests have no mode byte
                             sendResponse("STREAM_ERROR:PARAMS\n", fromWiFi);
                         else
                         {
                             STREAM_REQUEST sreq;
-                            memcpy(&sreq, &messageBuffer[3], sizeof(STREAM_REQUEST));
+                            int reqLen = dest - 5;
+                            memset(&sreq, 0, sizeof(STREAM_REQUEST));
+                            memcpy(&sreq, &messageBuffer[3], reqLen < (int)sizeof(STREAM_REQUEST) ? reqLen : (int)sizeof(STREAM_REQUEST));
 
                             switch(StreamPrepare(&sreq))
                             {
@@ -420,6 +422,9 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                                     break;
                                 case STREAM_ERR_BUSY:
                                     sendResponse("STREAM_ERROR:BUSY\n", fromWiFi);
+                                    break;
+                                case STREAM_ERR_MODE:
+                                    sendResponse("STREAM_ERROR:MODE\n", fromWiFi);
                                     break;
                                 default:
                                     sendResponse("STREAM_ERROR:PARAMS\n", fromWiFi);
@@ -440,6 +445,9 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             sprintf(msg, "STREAMMAXFREQ:%d\n", STREAM_MAX_FREQ);
                             sendResponse(msg, fromWiFi);
                             sendResponse("STREAMCHANNELS:1,2,4,8,16\n", fromWiFi);
+                            sendResponse("STREAMRLE:1\n", fromWiFi);
+                            sprintf(msg, "STREAMRLEMAXFREQ:%lu\n", (unsigned long)StreamRleMaxFreq());
+                            sendResponse(msg, fromWiFi);
                         }
                         break;
 

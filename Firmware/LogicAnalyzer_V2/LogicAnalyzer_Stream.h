@@ -12,15 +12,23 @@
 //Highest sample rate accepted (above STREAM_MAX_FREQ the stream ends with an overflow once the ring fills;
 //faster host links may sustain more than the reported value)
 #define STREAM_HARD_MAX_FREQ 20000000
-//Lowest sample rate reachable with the PIO divider (sys / (32 * 65536) ~= 95 Hz)
+//Lowest sample rate reachable with the PIO divider (sys / (32 * 65535) ~= 95 Hz)
 #define STREAM_MIN_FREQ 100
+
+//Cycles per sample of the RLE program (every path of the program takes exactly T cycles, T >= this)
+#if PICO_RP2350
+    #define STREAM_RLE_MIN_T 8
+#else
+    #define STREAM_RLE_MIN_T 9
+#endif
 
 typedef struct __attribute__((packed)) _STREAM_REQUEST
 {
     uint8_t firstChannel;
     uint8_t channelCount;
     uint32_t frequency;
-    uint8_t source;
+    uint8_t source; //0 = pins, 1 = counter (raw only), 2 = sparse test pattern, 3 = dense test pattern
+    uint8_t mode;   //0 = raw, 1 = RLE (a 7-byte request means raw)
 
 } STREAM_REQUEST;
 
@@ -29,9 +37,13 @@ typedef enum
     STREAM_OK = 0,
     STREAM_ERR_PARAMS,
     STREAM_ERR_FREQ,
-    STREAM_ERR_BUSY
+    STREAM_ERR_BUSY,
+    STREAM_ERR_MODE
 
 } STREAM_RESULT;
+
+//Highest sample rate accepted in RLE mode (sys clock / STREAM_RLE_MIN_T)
+uint32_t StreamRleMaxFreq(void);
 
 //Validates the request and prepares (but does not start) the PIO/DMA pipeline
 STREAM_RESULT StreamPrepare(const STREAM_REQUEST* request);
