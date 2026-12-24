@@ -45,6 +45,14 @@ namespace CLCapture
 
             bool emulator = opts.Port.Equals("emulator", StringComparison.OrdinalIgnoreCase);
 
+            // Accept stable symlinks such as /dev/serial/by-id/... by resolving them to the real device
+            if (!emulator && !OperatingSystem.IsWindows() && File.Exists(opts.Port))
+            {
+                var target = new FileInfo(opts.Port).ResolveLinkTarget(true);
+                if (target != null)
+                    opts.Port = target.FullName;
+            }
+
             if (!emulator && !SerialPort.GetPortNames().Any(p => p.Equals(opts.Port, StringComparison.OrdinalIgnoreCase)))
             {
                 Console.WriteLine("Cannot find specified serial port. Streaming only works over USB.");
