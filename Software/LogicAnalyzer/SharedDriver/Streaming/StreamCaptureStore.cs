@@ -17,6 +17,16 @@ namespace SharedDriver
     {
         long writtenBytes;      //bytes appended (some may still be in the FileStream buffer)
 
+        /// <summary>Words per index block: the index keeps the OR and AND of the packed words of every block.</summary>
+        public const int IndexWords = 1024;
+        readonly System.Collections.Generic.List<uint> indexOr = new System.Collections.Generic.List<uint>();
+        readonly System.Collections.Generic.List<uint> indexAnd = new System.Collections.Generic.List<uint>();
+        //Small cache of complete blocks (words), the growing last block is re-read
+        readonly System.Collections.Generic.Dictionary<long, uint[]> blockCache = new System.Collections.Generic.Dictionary<long, uint[]>();
+        readonly System.Collections.Generic.Queue<long> cacheOrder = new System.Collections.Generic.Queue<long>();
+        const int CacheBlocks = 256;
+        readonly uint[] chanMasks;
+
         public override StreamMode Mode => StreamMode.Raw;
         public int SamplesPerWord { get; }
         public override long ByteCount => Interlocked.Read(ref writtenBytes);
@@ -25,6 +35,10 @@ namespace SharedDriver
         public StreamCaptureStore(StreamSession Session, string? TempDirectory = null) : base(Session, TempDirectory, "bin")
         {
             SamplesPerWord = 32 / ChannelCount;
+            chanMasks = new uint[ChannelCount];
+            for (int k = 0; k < ChannelCount; k++)
+                for (int slot = 0; slot < SamplesPerWord; slot++)
+                    chanMasks[k] |= 1u << (slot * ChannelCount + k);
         }
 
         #region IStreamSink
@@ -41,6 +55,26 @@ namespace SharedDriver
                     throw new InvalidOperationException($"Non contiguous samples: expected {expected}, got {firstSampleIndex}");
 
                 file.Write(packedWords);
+
+                //Index: OR/AND of the words of each block
+                long word = writtenBytes / 4;
+                int words = packedWords.Length / 4;
+                for (int i = 0; i < words; i++, word++)
+                {
+                    uint w = BinaryPrimitives.ReadUInt32LittleEndian(packedWords.Slice(i * 4));
+                    if (word % IndexWords == 0)
+                    {
+                        indexOr.Add(w);
+                        indexAnd.Add(w);
+                    }
+                    else
+                    {
+                        int b = indexOr.Count - 1;
+                        indexOr[b] |= w;
+                        indexAnd[b] &= w;
+                    }
+                }
+
                 Interlocked.Add(ref writtenBytes, packedWords.Length);
                 Interlocked.Exchange(ref this.sampleCount, firstSampleIndex + sampleCount);
             }
@@ -225,9 +259,108 @@ namespace SharedDriver
         }
 
         /// <summary>
+        /// Words of index block b (complete blocks cached). Returns the words stored so far for the last block.
+        /// </summary>
+        uint[] ReadBlock(long b)
+        {
+            lock (sync)
+            {
+                if (disposed)
+                    throw new ObjectDisposedException(nameof(StreamCaptureStore));
+
+                if (blockCache.TryGetValue(b, out var cached))
+                    return cached;
+
+                long totalWords = writtenBytes / 4;
+                long first = b * IndexWords;
+                int n = (int)Math.Clamp(totalWords - first, 0, IndexWords);
+                var words = new uint[n];
+                if (n > 0)
+                {
+                    file.Flush();
+                    byte[] buf = ArrayPool<byte>.Shared.Rent(n * 4);
+                    try
+                    {
+                        int read = 0;
+                        while (read < n * 4)
+                        {
+                            int r = RandomAccess.Read(file.SafeFileHandle, buf.AsSpan(read, n * 4 - read), first * 4 + read);
+                            if (r <= 0)
+                                throw new IOException("Unexpected end of the stream temp file");
+                            read += r;
+                        }
+                        for (int i = 0; i < n; i++)
+                            words[i] = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(i * 4));
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(buf);
+                    }
+                }
+
+                if (n == IndexWords)
+                {
+                    blockCache[b] = words;
+                    cacheOrder.Enqueue(b);
+                    if (cacheOrder.Count > CacheBlocks)
+                        blockCache.Remove(cacheOrder.Dequeue());
+                }
+                return words;
+            }
+        }
+
+        /// <summary>OR/AND of the packed words [w0, w1) (w1 &lt;= stored words). approx: partially covered blocks use the block masks.</summary>
+        void AccumulateWords(long w0, long w1, bool approx, ref uint orAcc, ref uint andAcc)
+        {
+            while (w0 < w1)
+            {
+                long b = w0 / IndexWords;
+                long bs = b * IndexWords, be = bs + IndexWords;
+                long to = Math.Min(be, w1);
+                bool whole = w0 == bs && be <= w1;
+                if (whole || approx)
+                {
+                    lock (sync)
+                    {
+                        if (b < indexOr.Count && (whole || approx))
+                        {
+                            orAcc |= indexOr[(int)b];
+                            andAcc &= indexAnd[(int)b];
+                            w0 = to;
+                            continue;
+                        }
+                    }
+                }
+
+                var words = ReadBlock(b);
+                for (long w = w0; w < to && w - bs < words.Length; w++)
+                {
+                    uint v = words[w - bs];
+                    orAcc |= v;
+                    andAcc &= v;
+                }
+                w0 = to;
+            }
+        }
+
+        /// <summary>One sample through the block cache.</summary>
+        uint SampleFromBlocks(long s)
+        {
+            int spw = SamplesPerWord;
+            long w = s / spw;
+            var words = ReadBlock(w / IndexWords);
+            int i = (int)(w % IndexWords);
+            if (i >= words.Length)
+                return 0;
+            return (words[i] >> (int)((s % spw) * ChannelCount)) & SampleMask;
+        }
+
+        /// <summary>
         /// Decimated view for drawing: splits [startSample, endSample) into `columns` buckets and reports, per channel and bucket,
         /// whether the channel was low (bit 0) and/or high (bit 1) inside the bucket. 0 = no data.
-        /// dest layout: dest[channel * columns + column]. Cost is proportional to the sample range (word-wise OR/AND).
+        /// dest layout: dest[channel * columns + column]. Whole index blocks use the block OR/AND; blocks much narrower than
+        /// a column are not read (at most 1/8 column of error at their boundaries), so the cost is bounded by the columns
+        /// and the blocks in range, not by the samples.
         /// </summary>
         public override void GetActivity(long startSample, long endSample, int columns, byte[] dest)
         {
@@ -249,91 +382,170 @@ namespace SharedDriver
             double samplesPerColumn = (double)(endSample - startSample) / columns;
             int spw = SamplesPerWord;
             uint sMask = SampleMask;
+            bool approx = (double)IndexWords * spw * 8 <= samplesPerColumn;
 
-            //Per channel masks selecting that channel's bit in every slot of a word
-            uint[] chanMasks = new uint[c];
-            for (int k = 0; k < c; k++)
-                for (int s = 0; s < spw; s++)
-                    chanMasks[k] |= 1u << (s * c + k);
-
-            //Bounded read: at most ~32 MB of packed data per call
-            const long MaxBytes = 32L << 20;
-            if ((dataEnd - dataStart) / spw * 4 > MaxBytes)
-                dataStart = dataEnd - MaxBytes / 4 * spw;
-
-            byte[] buffer = ArrayPool<byte>.Shared.Rent((int)((dataEnd - dataStart) / spw + 2) * 4);
-            try
+            int firstCol = (int)Math.Max(0, Math.Floor((dataStart - startSample) / samplesPerColumn) - 2);
+            for (int col = firstCol; col < columns; col++)
             {
-                ReadWords(dataStart, dataEnd - dataStart, buffer, out _);
-                long baseWord = dataStart / spw;
-
-                int firstCol = (int)Math.Max(0, Math.Floor((dataStart - startSample) / samplesPerColumn) - 2);
-                for (int col = firstCol; col < columns; col++)
+                long s0 = startSample + (long)Math.Ceiling(col * samplesPerColumn);
+                long s1 = startSample + (long)Math.Ceiling((col + 1) * samplesPerColumn);
+                if (s1 <= s0) s1 = s0 + 1;
+                if (s0 < dataStart) s0 = dataStart;
+                if (s1 > dataEnd) s1 = dataEnd;
+                if (s0 >= s1)
                 {
-                    long s0 = startSample + (long)Math.Ceiling(col * samplesPerColumn);
-                    long s1 = startSample + (long)Math.Ceiling((col + 1) * samplesPerColumn);
-                    if (s1 <= s0) s1 = s0 + 1;
-                    if (s0 < dataStart) s0 = dataStart;
-                    if (s1 > dataEnd) s1 = dataEnd;
-                    if (s0 >= s1)
-                    {
-                        if (s0 >= dataEnd) break;
-                        continue;
-                    }
+                    if (s0 >= dataEnd) break;
+                    continue;
+                }
 
-                    uint orAcc = 0, andAcc = 0xFFFFFFFF;
-                    uint orPartial = 0, andPartial = sMask;
-                    bool havePartial = false;
-                    long s = s0;
+                uint orAcc = 0, andAcc = 0xFFFFFFFF;
+                uint orPartial = 0, andPartial = sMask;
+                bool havePartial = false, haveFull = false;
+                long s = s0;
 
-                    //Leading partial word, per sample
-                    while (s < s1 && (s % spw) != 0)
-                    {
-                        uint w = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan((int)(s / spw - baseWord) * 4));
-                        uint v = (w >> (int)((s % spw) * c)) & sMask;
-                        orPartial |= v; andPartial &= v; havePartial = true;
-                        s++;
-                    }
+                //Leading partial word, per sample
+                while (s < s1 && (s % spw) != 0)
+                {
+                    uint v = SampleFromBlocks(s);
+                    orPartial |= v; andPartial &= v; havePartial = true;
+                    s++;
+                }
 
-                    //Full words
-                    bool haveFull = false;
-                    while (s + spw <= s1)
-                    {
-                        uint w = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan((int)(s / spw - baseWord) * 4));
-                        orAcc |= w; andAcc &= w; haveFull = true;
-                        s += spw;
-                    }
+                //Full words
+                long w0 = s / spw, w1 = s1 / spw;
+                if (w1 > w0)
+                {
+                    AccumulateWords(w0, w1, approx, ref orAcc, ref andAcc);
+                    haveFull = true;
+                    s = w1 * spw;
+                }
 
-                    //Trailing partial word
-                    while (s < s1)
-                    {
-                        uint w = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan((int)(s / spw - baseWord) * 4));
-                        uint v = (w >> (int)((s % spw) * c)) & sMask;
-                        orPartial |= v; andPartial &= v; havePartial = true;
-                        s++;
-                    }
+                //Trailing partial word
+                while (s < s1)
+                {
+                    uint v = SampleFromBlocks(s);
+                    orPartial |= v; andPartial &= v; havePartial = true;
+                    s++;
+                }
 
-                    for (int k = 0; k < c; k++)
+                for (int k = 0; k < c; k++)
+                {
+                    byte flags = 0;
+                    if (haveFull)
                     {
-                        byte flags = 0;
-                        if (haveFull)
-                        {
-                            if ((orAcc & chanMasks[k]) != 0) flags |= 2;
-                            if ((andAcc & chanMasks[k]) != chanMasks[k]) flags |= 1;
-                        }
-                        if (havePartial)
-                        {
-                            if ((orPartial & (1u << k)) != 0) flags |= 2;
-                            if ((andPartial & (1u << k)) == 0) flags |= 1;
-                        }
-                        dest[k * columns + col] = flags;
+                        if ((orAcc & chanMasks[k]) != 0) flags |= 2;
+                        if ((andAcc & chanMasks[k]) != chanMasks[k]) flags |= 1;
                     }
+                    if (havePartial)
+                    {
+                        if ((orPartial & (1u << k)) != 0) flags |= 2;
+                        if ((andPartial & (1u << k)) == 0) flags |= 1;
+                    }
+                    dest[k * columns + col] = flags;
                 }
             }
-            finally
+        }
+
+        /// <summary>Value of the masked channels if they are constant in index block b, null otherwise.</summary>
+        uint? ConstantInBlock(long b, uint mask)
+        {
+            uint o, a;
+            lock (sync)
             {
-                ArrayPool<byte>.Shared.Return(buffer);
+                if (b >= indexOr.Count)
+                    return null;
+                o = indexOr[(int)b];
+                a = indexAnd[(int)b];
             }
+
+            uint v = 0;
+            for (int k = 0; k < ChannelCount; k++)
+            {
+                if (((mask >> k) & 1) == 0)
+                    continue;
+                uint cm = chanMasks[k];
+                if ((a & cm) == cm) v |= 1u << k;
+                else if ((o & cm) != 0) return null;
+            }
+            return v;
+        }
+
+        public override long FindNextEdge(long from, uint channelMask)
+        {
+            uint mask = channelMask & SampleMask;
+            long total = SampleCount;
+            if (mask == 0)
+                return -1;
+            if (from < 0)
+                from = 0;
+            if (from >= total - 1)
+                return -1;
+
+            int spw = SamplesPerWord;
+            long blockSamples = (long)IndexWords * spw;
+            uint t = SampleFromBlocks(from) & mask;
+            long s = from + 1;
+            while (s < total)
+            {
+                long b = s / blockSamples;
+                long blockEnd = Math.Min(total, (b + 1) * blockSamples);
+                if (s == b * blockSamples && ConstantInBlock(b, mask) == t && blockEnd == (b + 1) * blockSamples)
+                {
+                    s = blockEnd;
+                    continue;
+                }
+
+                var words = ReadBlock(b);
+                long baseSample = b * blockSamples;
+                for (; s < blockEnd; s++)
+                {
+                    long off = s - baseSample;
+                    int wi = (int)(off / spw);
+                    if (wi >= words.Length)
+                        return -1;
+                    uint v = (words[wi] >> (int)((off % spw) * ChannelCount)) & mask;
+                    if (v != t)
+                        return s;
+                }
+            }
+            return -1;
+        }
+
+        public override long FindPreviousEdge(long from, uint channelMask)
+        {
+            uint mask = channelMask & SampleMask;
+            long total = SampleCount;
+            if (mask == 0)
+                return -1;
+            from = Math.Min(from, total);
+            if (from < 2)
+                return -1;
+
+            int spw = SamplesPerWord;
+            long blockSamples = (long)IndexWords * spw;
+            //u = level at from-1; the edge is the end of the first earlier sample with another level
+            uint u = SampleFromBlocks(from - 1) & mask;
+            long s = from - 2;
+            while (s >= 0)
+            {
+                long b = s / blockSamples;
+                long baseSample = b * blockSamples;
+                if (s == baseSample + blockSamples - 1 && ConstantInBlock(b, mask) == u)
+                {
+                    s = baseSample - 1;
+                    continue;
+                }
+
+                var words = ReadBlock(b);
+                for (; s >= baseSample; s--)
+                {
+                    long off = s - baseSample;
+                    uint v = (words[(int)(off / spw)] >> (int)((off % spw) * ChannelCount)) & mask;
+                    if (v != u)
+                        return s + 1;
+                }
+            }
+            return -1;
         }
 
         #endregion

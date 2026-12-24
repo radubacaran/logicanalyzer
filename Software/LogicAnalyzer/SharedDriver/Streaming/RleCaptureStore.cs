@@ -507,9 +507,10 @@ namespace SharedDriver
                         while (b < blockStart.Count && pos < s1 && pos < committedSamples)
                         {
                             long bs = blockStart[b], be = BlockEnd(b);
-                            if (bs >= pos && be <= s1)
+                            //Whole block inside the column, or a block much narrower than the column (at most 1/8 of
+                            //a column of error at its boundaries): use the block masks without reading it
+                            if ((bs >= pos && be <= s1) || (be - bs) * 8 <= samplesPerColumn)
                             {
-                                //Whole block inside the column
                                 orAcc |= blockOr[b];
                                 andAcc &= blockAnd[b];
                                 any = true;
@@ -566,6 +567,127 @@ namespace SharedDriver
                     any = true;
                 }
                 pos = end;
+            }
+        }
+
+        #endregion
+
+        #region Edge search
+
+        public override long FindNextEdge(long from, uint channelMask)
+        {
+            uint mask = channelMask & SampleMask;
+            if (mask == 0)
+                return -1;
+            if (from < 0)
+                from = 0;
+
+            lock (sync)
+            {
+                if (disposed)
+                    throw new ObjectDisposedException(nameof(RleCaptureStore));
+
+                if (from >= sampleCount - 1)
+                    return -1;
+
+                int c = ChannelCount;
+                bool haveT = false;
+                uint t = 0;
+
+                if (from < committedSamples && blockStart.Count > 0)
+                {
+                    for (int b = FindBlock(from); b < blockStart.Count; b++)
+                    {
+                        //Block where the channels stay at the current level: skip without reading it
+                        if (haveT && ((blockOr[b] ^ blockAnd[b]) & mask) == 0 && (blockAnd[b] & mask) == t)
+                            continue;
+
+                        var records = ReadBlockLocked(b);
+                        long pos = blockStart[b];
+                        for (int i = 0; i < records.Length; i++)
+                        {
+                            uint w = records[i];
+                            long end = pos + (long)(w >> c) + 1;
+                            if (end > from)
+                            {
+                                uint v = w & mask;
+                                if (!haveT) { t = v; haveT = true; }
+                                else if (v != t) return pos;
+                            }
+                            pos = end;
+                        }
+                    }
+                }
+
+                if (tailOpen && committedSamples + tailLength > from)
+                {
+                    uint v = tailValue & mask;
+                    if (haveT && v != t && committedSamples > from)
+                        return committedSamples;
+                }
+
+                return -1;
+            }
+        }
+
+        public override long FindPreviousEdge(long from, uint channelMask)
+        {
+            uint mask = channelMask & SampleMask;
+            if (mask == 0)
+                return -1;
+
+            lock (sync)
+            {
+                if (disposed)
+                    throw new ObjectDisposedException(nameof(RleCaptureStore));
+
+                from = Math.Min(from, sampleCount);
+                if (from < 2)
+                    return -1;
+
+                long q = from - 1; //the edge must lie at or before q
+                int c = ChannelCount;
+                bool haveU = false;
+                uint u = 0;
+
+                if (tailOpen && q >= committedSamples)
+                {
+                    u = tailValue & mask;
+                    haveU = true;
+                    q = committedSamples - 1;
+                    if (q < 0)
+                        return -1;
+                }
+
+                if (blockStart.Count == 0)
+                    return -1;
+
+                long[] starts = new long[BlockRecords];
+                for (int b = FindBlock(q); b >= 0; b--)
+                {
+                    if (haveU && ((blockOr[b] ^ blockAnd[b]) & mask) == 0 && (blockAnd[b] & mask) == u)
+                        continue;
+
+                    var records = ReadBlockLocked(b);
+                    long pos = blockStart[b];
+                    for (int i = 0; i < records.Length; i++)
+                    {
+                        starts[i] = pos;
+                        pos += (long)(records[i] >> c) + 1;
+                    }
+
+                    for (int i = records.Length - 1; i >= 0; i--)
+                    {
+                        if (starts[i] > q)
+                            continue;
+                        uint v = records[i] & mask;
+                        long end = starts[i] + (long)(records[i] >> c) + 1;
+                        if (!haveU) { u = v; haveU = true; }
+                        else if (v != u) return end;
+                    }
+                }
+
+                return -1;
             }
         }
 

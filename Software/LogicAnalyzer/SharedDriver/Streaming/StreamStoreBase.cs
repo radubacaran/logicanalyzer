@@ -72,6 +72,14 @@ namespace SharedDriver
         /// clipped to the range. Cost: proportional to the runs for RLE, to the samples for raw.
         /// </summary>
         void ForEachRun(long firstSample, long count, StreamRunVisitor visitor);
+        /// <summary>
+        /// Smallest sample index s &gt; from where one of the channels in channelMask (bit k = channel FirstChannel+k)
+        /// changes, i.e. sample[s] differs from sample[s-1] on those bits. -1 if there is none. Uses the block index to skip
+        /// stretches where those channels are constant (cheap on long idle streams).
+        /// </summary>
+        long FindNextEdge(long from, uint channelMask);
+        /// <summary>Largest sample index s &lt; from (s &gt;= 1) where one of the channels in channelMask changes, -1 if none.</summary>
+        long FindPreviousEdge(long from, uint channelMask);
         /// <summary>Converts a window into the app's regular capture representation (frequency = rounded exact rate).</summary>
         CaptureSession ToCaptureSession(long firstSample, int count, string[]? channelNames = null);
         /// <summary>Writes the stream in its native format to `path` plus a JSON description (`path` + ".json").</summary>
@@ -209,6 +217,8 @@ namespace SharedDriver
         public abstract byte[] GetChannelSamples(int channelIndex, long firstSample, int count);
         public abstract void GetActivity(long startSample, long endSample, int columns, byte[] dest);
         public abstract void ForEachRun(long firstSample, long count, StreamRunVisitor visitor);
+        public abstract long FindNextEdge(long from, uint channelMask);
+        public abstract long FindPreviousEdge(long from, uint channelMask);
         public abstract void SaveRaw(string path);
 
         /// <summary>Default maximum number of samples converted into a CaptureSession.</summary>
