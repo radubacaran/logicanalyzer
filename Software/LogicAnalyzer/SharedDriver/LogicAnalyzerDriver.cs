@@ -83,8 +83,10 @@ namespace SharedDriver
         private void InitSerialPort(string SerialPort, int Bauds)
         {
             sp = new SerialPort(SerialPort, Bauds);
-            sp.RtsEnable = true;
-            sp.DtrEnable = true;
+            //Pseudo-terminals (virtual ports, test fakes) reject modem control ioctls
+            bool isPty = SerialPort.StartsWith("/dev/pts/");
+            sp.RtsEnable = !isPty;
+            sp.DtrEnable = !isPty;
             sp.NewLine = "\n";
             sp.ReadBufferSize = 1024 * 1024;
             sp.WriteBufferSize = 1024 * 1024;
