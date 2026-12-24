@@ -347,7 +347,9 @@ namespace SharedDriver
         /// RLE: one record per run, emitted when the run ends (value change or record saturation), the first record
         /// over-counted by the virtual sample (value 0) before sample 0, the open run flushed on stop.
         /// Overflow model: records enter a ring of EmulatedRingRecords drained at MaxBytesPerSecond/4 records/s;
-        /// when it fills, the stream ends with END reason 1 (the records sent before are valid).
+        /// when it fills, the stream ends with END reason 1 (the records sent before are valid). The ring is drained in
+        /// signal time (the sample at which each record is emitted), like on the device, not in host time: a stalled
+        /// generator thread catching up must not look like an overflow.
         /// </summary>
         void GenerateRle(StreamSession session, StreamReceiver receiver, StreamRate rate, ref ushort seq, DeliverFn deliver)
         {
@@ -357,7 +359,8 @@ namespace SharedDriver
             var sw = Stopwatch.StartNew();
             double drain = EmulatedMaxBytesPerSecond / 4.0;
             double ring = 0;
-            double lastT = 0;
+            double emitTime = 0;       //signal time of the record being emitted
+            double lastEmit = 0;
             long covered = 0;          //samples covered by the records sent (virtual sample excluded)
             bool first = true;
 
@@ -397,7 +400,8 @@ namespace SharedDriver
             void AddRecord(uint rec, ref ushort sq)
             {
                 records.Add(rec);
-                ring++;
+                ring = Math.Max(0, ring - (emitTime - lastEmit) * drain) + 1;
+                lastEmit = emitTime;
                 if (records.Count == MaxRecordsPerPacket)
                     FlushPacket(ref sq);
             }
@@ -409,8 +413,6 @@ namespace SharedDriver
                 long target = (long)(t * rate.Hz);
                 bool overflow = OverflowAfterSeconds.HasValue && t >= OverflowAfterSeconds.Value;
 
-                ring = Math.Max(0, ring - (t - lastT) * drain);
-                lastT = t;
 
                 int produced = 0;
                 while (!overflow && produced < MaxRecordsPerLoop)
@@ -418,6 +420,7 @@ namespace SharedDriver
                     //Saturated open run: the device emits a full record and keeps counting
                     if (src.End - src.Start > maxLen && src.Start + maxLen <= target && !first)
                     {
+                        emitTime = (src.Start + maxLen) / rate.Hz;
                         AddRecord(StreamReceiver.EncodeRecord(src.Value, maxLen, c), ref seq);
                         covered += maxLen;
                         src.Start += maxLen;
@@ -426,6 +429,7 @@ namespace SharedDriver
                     }
                     if (src.End > target)
                         break;
+                    emitTime = src.End / rate.Hz;
                     AddRun(src.Value, src.End - src.Start, ref seq);
                     src.Next();
                     produced++;
@@ -439,6 +443,7 @@ namespace SharedDriver
                 bool end = stop || overflow;
                 if (end)
                 {
+                    emitTime = Math.Max(emitTime, target / rate.Hz);
                     if (!overflow && target > src.Start)
                     {
                         //Flush the open run, cut at the stop point
