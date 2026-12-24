@@ -12,6 +12,7 @@
 #include "LogicAnalyzer.pio.h"
 #include "LogicAnalyzer_Structs.h"
 #include "LogicAnalyzer_Capture.h"
+#include "LogicAnalyzer_Stream.h"
 #include "hardware/structs/syscfg.h"
 #include "hardware/structs/systick.h"
 #include "tusb.h"
@@ -93,6 +94,8 @@ uint32_t blinkCount = 0;
 
 //Capture request pointer
 CAPTURE_REQUEST* req;
+//A stream has been prepared and must be run from the main loop
+bool streamPending = false;
 
 #ifdef USE_CYGW_WIFI
 
@@ -386,6 +389,54 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                         LED_ON();
                         break;
 
+                    case 7: //Stream start
+
+                        if(fromWiFi)
+                            sendResponse("STREAM_ERROR:WIFI\n", fromWiFi);
+                        else if(capturing || streamPending)
+                            sendResponse("STREAM_ERROR:BUSY\n", fromWiFi);
+                        else if(dest < 3 + (int)sizeof(STREAM_REQUEST) + 2)
+                            sendResponse("STREAM_ERROR:PARAMS\n", fromWiFi);
+                        else
+                        {
+                            STREAM_REQUEST sreq;
+                            memcpy(&sreq, &messageBuffer[3], sizeof(STREAM_REQUEST));
+
+                            switch(StreamPrepare(&sreq))
+                            {
+                                case STREAM_OK:
+                                    sendResponse("STREAM_STARTED\n", fromWiFi);
+                                    stdio_flush();
+                                    streamPending = true;
+                                    break;
+                                case STREAM_ERR_FREQ:
+                                    sendResponse("STREAM_ERROR:FREQ\n", fromWiFi);
+                                    break;
+                                case STREAM_ERR_BUSY:
+                                    sendResponse("STREAM_ERROR:BUSY\n", fromWiFi);
+                                    break;
+                                default:
+                                    sendResponse("STREAM_ERROR:PARAMS\n", fromWiFi);
+                                    break;
+                            }
+                        }
+                        break;
+
+                    case 8: //Stream stop while idle: nothing to do (a late stop after END), stay silent
+                        break;
+
+                    case 9: //Stream info
+                        {
+                            char msg[64];
+                            sendResponse("STREAM:1\n", fromWiFi);
+                            sprintf(msg, "STREAMMAXBYTES:%d\n", STREAM_MAX_BYTES);
+                            sendResponse(msg, fromWiFi);
+                            sprintf(msg, "STREAMMAXFREQ:%d\n", STREAM_MAX_FREQ);
+                            sendResponse(msg, fromWiFi);
+                            sendResponse("STREAMCHANNELS:1,2,4,8,16\n", fromWiFi);
+                        }
+                        break;
+
                     default:
 
                         sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi); //Unknown message
@@ -517,6 +568,14 @@ bool processWiFiInput(bool skipProcessing)
 
 #endif
 
+#ifdef USE_CYGW_WIFI
+/// @brief Keeps the WiFi event queue moving while streaming (WiFi data is discarded)
+void streamIdle()
+{
+    processWiFiInput(true);
+}
+#endif
+
 /// @brief Process input data from the host application if it is available
 void processInput()
 {
@@ -603,8 +662,19 @@ int main()
 
     while(1)
     {
+        if(streamPending)
+        {
+            bufferPos = 0;
+            #ifdef USE_CYGW_WIFI
+                StreamRun(streamIdle);
+            #else
+                StreamRun(NULL);
+            #endif
+            streamPending = false;
+            bufferPos = 0;
+        }
         //Are we capturing?
-        if(capturing)
+        else if(capturing)
         {
             //Is the PIO units still working?
             if(!IsCapturing())

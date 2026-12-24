@@ -25,5 +25,6 @@ bool IsCapturing();
 uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* captureMode);
 volatile uint32_t* GetTimestamps(uint8_t* length);
 void check_fast_interrupt();
+uint8_t* GetCaptureBufferRaw();
 
 #endif

@@ -140,4 +140,7 @@ pico_add_extra_outputs(LogicAnalyzer)
 
 target_include_directories(LogicAnalyzer PRIVATE ${CMAKE_CURRENT_LIST_DIR} )
 
+# Larger CDC buffers for continuous streaming (one 4 KB packet fits in the TX FIFO, multi-packet IN transfers)
+target_compile_definitions(LogicAnalyzer PRIVATE CFG_TUD_CDC_TX_BUFSIZE=16384 CFG_TUD_CDC_RX_BUFSIZE=4096 CFG_TUD_CDC_EP_BUFSIZE=4096)
+
 target_compile_definitions(LogicAnalyzer PUBLIC USBD_MANUFACTURER="Dr. Gusman" USBD_PRODUCT="LogicAnalyzer" USBD_VID=0x1209 USBD_PID=0x3020)

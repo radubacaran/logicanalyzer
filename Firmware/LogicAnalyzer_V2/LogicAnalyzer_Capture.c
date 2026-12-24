@@ -72,6 +72,12 @@ static exception_handler_t oldSysTickHandler;
 //Main capture buffer, aligned at a dword boundary.
 static uint8_t captureBuffer[CAPTURE_BUFFER_SIZE] __attribute__((aligned(4)));
 
+//Raw access to the capture buffer (used as the streaming ring)
+uint8_t* GetCaptureBufferRaw()
+{
+    return captureBuffer;
+}
+
 #define CAPTURE_TYPE_SIMPLE 0
 #define CAPTURE_TYPE_COMPLEX 1
 #define CAPTURE_TYPE_FAST 2
