@@ -173,8 +173,8 @@ namespace StreamingTests
                     if (got != e)
                     {
                         extra++;
-                        //The missing level must exist within spc/8 of the column
-                        long a = Math.Max(0, s0 - (long)(spc / 8) - 1), b = Math.Min(v.Length, s1 + (long)(spc / 8) + 1);
+                        //The missing level must exist within spc/2 of the column
+                        long a = Math.Max(0, s0 - (long)(spc / 2) - 1), b = Math.Min(v.Length, s1 + (long)(spc / 2) + 1);
                         byte near = 0;
                         for (long s = a; s < b; s++)
                             near |= (byte)(((v[s] >> k) & 1) == 1 ? 2 : 1);

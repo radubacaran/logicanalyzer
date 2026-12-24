@@ -507,9 +507,9 @@ namespace SharedDriver
                         while (b < blockStart.Count && pos < s1 && pos < committedSamples)
                         {
                             long bs = blockStart[b], be = BlockEnd(b);
-                            //Whole block inside the column, or a block much narrower than the column (at most 1/8 of
-                            //a column of error at its boundaries): use the block masks without reading it
-                            if ((bs >= pos && be <= s1) || (be - bs) * 8 <= samplesPerColumn)
+                            //Whole block inside the column, or a block at most half as wide as the column (at most 1/2 of
+                            //a column of error at its boundaries, below a pixel): use the block masks without reading it
+                            if ((bs >= pos && be <= s1) || (be - bs) * 2 <= samplesPerColumn)
                             {
                                 orAcc |= blockOr[b];
                                 andAcc &= blockAnd[b];

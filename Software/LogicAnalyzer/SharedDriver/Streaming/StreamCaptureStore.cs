@@ -56,23 +56,16 @@ namespace SharedDriver
 
                 file.Write(packedWords);
 
-                //Index: OR/AND of the words of each block
+                //Index: OR/AND of the words of each block (slots past the valid samples do not count)
                 long word = writtenBytes / 4;
                 int words = packedWords.Length / 4;
                 for (int i = 0; i < words; i++, word++)
                 {
                     uint w = BinaryPrimitives.ReadUInt32LittleEndian(packedWords.Slice(i * 4));
-                    if (word % IndexWords == 0)
-                    {
-                        indexOr.Add(w);
-                        indexAnd.Add(w);
-                    }
-                    else
-                    {
-                        int b = indexOr.Count - 1;
-                        indexOr[b] |= w;
-                        indexAnd[b] &= w;
-                    }
+                    int valid = (int)Math.Min(SamplesPerWord, (long)sampleCount - (long)i * SamplesPerWord);
+                    if (valid <= 0)
+                        break;
+                    AddToIndex(word, NeutralizePadding(w, valid));
                 }
 
                 Interlocked.Add(ref writtenBytes, packedWords.Length);
@@ -80,9 +73,55 @@ namespace SharedDriver
             }
         }
 
+        /// <summary>Replaces the slots from `valid` on with the last valid sample, so they do not change the OR/AND.</summary>
+        uint NeutralizePadding(uint w, int valid)
+        {
+            if (valid >= SamplesPerWord)
+                return w;
+            int c = ChannelCount;
+            uint last = (w >> ((valid - 1) * c)) & SampleMask;
+            for (int slot = valid; slot < SamplesPerWord; slot++)
+                w = (w & ~(SampleMask << (slot * c))) | (last << (slot * c));
+            return w;
+        }
+
+        void AddToIndex(long word, uint w)
+        {
+            if (word % IndexWords == 0)
+            {
+                indexOr.Add(w);
+                indexAnd.Add(w);
+            }
+            else
+            {
+                int b = indexOr.Count - 1;
+                indexOr[b] |= w;
+                indexAnd[b] &= w;
+            }
+        }
+
         protected override void Truncate(long totalSamples)
         {
             Interlocked.Exchange(ref sampleCount, totalSamples);
+
+            //Rebuild the index from the block holding the new end (the samples after it no longer count)
+            int spw = SamplesPerWord;
+            long words = (totalSamples + spw - 1) / spw;
+            long firstBlock = Math.Max(0, words - 1) / IndexWords;
+            if (firstBlock >= indexOr.Count)
+                return;
+            indexOr.RemoveRange((int)firstBlock, indexOr.Count - (int)firstBlock);
+            indexAnd.RemoveRange((int)firstBlock, indexAnd.Count - (int)firstBlock);
+            blockCache.Clear();
+            cacheOrder.Clear();
+            file.Flush();
+            var buf = new byte[4];
+            for (long w = firstBlock * IndexWords; w < words; w++)
+            {
+                RandomAccess.Read(file.SafeFileHandle, buf, w * 4);
+                int valid = (int)Math.Min(spw, totalSamples - w * spw);
+                AddToIndex(w, NeutralizePadding(BinaryPrimitives.ReadUInt32LittleEndian(buf), valid));
+            }
         }
 
         protected override void FinishWriting()
@@ -359,7 +398,7 @@ namespace SharedDriver
         /// Decimated view for drawing: splits [startSample, endSample) into `columns` buckets and reports, per channel and bucket,
         /// whether the channel was low (bit 0) and/or high (bit 1) inside the bucket. 0 = no data.
         /// dest layout: dest[channel * columns + column]. Whole index blocks use the block OR/AND; blocks much narrower than
-        /// a column are not read (at most 1/8 column of error at their boundaries), so the cost is bounded by the columns
+        /// a column are not read (at most 1/2 column of error at their boundaries), so the cost is bounded by the columns
         /// and the blocks in range, not by the samples.
         /// </summary>
         public override void GetActivity(long startSample, long endSample, int columns, byte[] dest)
@@ -382,7 +421,7 @@ namespace SharedDriver
             double samplesPerColumn = (double)(endSample - startSample) / columns;
             int spw = SamplesPerWord;
             uint sMask = SampleMask;
-            bool approx = (double)IndexWords * spw * 8 <= samplesPerColumn;
+            bool approx = (double)IndexWords * spw * 2 <= samplesPerColumn;
 
             int firstCol = (int)Math.Max(0, Math.Floor((dataStart - startSample) / samplesPerColumn) - 2);
             for (int col = firstCol; col < columns; col++)
@@ -402,6 +441,15 @@ namespace SharedDriver
                 uint orPartial = 0, andPartial = sMask;
                 bool havePartial = false, haveFull = false;
                 long s = s0;
+
+                if (approx)
+                {
+                    //Wide columns: whole words (at most one word of error), nothing read sample by sample
+                    long wa = s0 / spw, wb = Math.Min((s1 + spw - 1) / spw, (dataEnd + spw - 1) / spw);
+                    AccumulateWords(wa, wb, true, ref orAcc, ref andAcc);
+                    haveFull = true;
+                    s = s1;
+                }
 
                 //Leading partial word, per sample
                 while (s < s1 && (s % spw) != 0)
