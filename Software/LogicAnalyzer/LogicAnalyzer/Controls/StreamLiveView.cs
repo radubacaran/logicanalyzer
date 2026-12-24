@@ -13,6 +13,8 @@ namespace LogicAnalyzer.Controls
     /// Rolling ("follow") view of a running stream, Saleae style: the right edge is "now", the view covers the last
     /// WindowSeconds. It never touches individual samples on the UI thread: each frame asks the store for a decimated
     /// per-pixel activity map (low / high / both) computed word-wise on the packed data.
+    /// Works on any IStreamCaptureStore (raw or RLE). For RLE the device only reports changes, so the right edge follows
+    /// the store's live estimate and the last level is extended up to it.
     /// Call Refresh() from a timer (~30 fps); it only redraws when new samples arrived.
     /// Mouse wheel changes the window length.
     /// </summary>
@@ -22,7 +24,7 @@ namespace LogicAnalyzer.Controls
         const double AxisHeight = 22;
         static readonly double[] WindowSteps = { 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60 };
 
-        StreamCaptureStore? store;
+        IStreamCaptureStore? store;
         byte[] activity = Array.Empty<byte>();
         long lastRenderedCount = -1;
         double lastRenderedWidth = -1;
@@ -44,7 +46,7 @@ namespace LogicAnalyzer.Controls
             }
         }
 
-        public StreamCaptureStore? Store
+        public IStreamCaptureStore? Store
         {
             get { return store; }
             set
@@ -67,7 +69,7 @@ namespace LogicAnalyzer.Controls
             if (store == null)
                 return;
 
-            if (store.SampleCount != lastRenderedCount || Bounds.Width != lastRenderedWidth)
+            if (store.GetLiveSampleCount() != lastRenderedCount || Bounds.Width != lastRenderedWidth)
                 InvalidateVisual();
         }
 
@@ -98,11 +100,13 @@ namespace LogicAnalyzer.Controls
             if (columns < 10 || bounds.Height < AxisHeight + 10)
                 return;
 
-            long total = st.SampleCount;
+            long stored = st.SampleCount;
+            long total = Math.Max(stored, st.GetLiveSampleCount());
             lastRenderedCount = total;
             lastRenderedWidth = bounds.Width;
+            double rate = st.SampleRate;
 
-            long windowSamples = Math.Max(columns, (long)(WindowSeconds * st.Frequency));
+            long windowSamples = Math.Max(columns, (long)(WindowSeconds * rate));
             long end = Math.Max(total, windowSamples);
             long start = end - windowSamples;
 
@@ -112,8 +116,24 @@ namespace LogicAnalyzer.Controls
             try
             {
                 st.GetActivity(start, end, columns, activity);
+
+                //RLE: no record since the last change means the level did not change: extend it to "now"
+                if (total > stored && stored > 0)
+                {
+                    int last = st.GetSample(stored - 1);
+                    double spc = (double)(end - start) / columns;
+                    int firstCol = (int)Math.Max(0, Math.Floor((stored - start) / spc));
+                    int lastCol = (int)Math.Min(columns - 1, Math.Floor((total - 1 - start) / spc));
+                    for (int col = firstCol; col <= lastCol; col++)
+                        for (int k = 0; k < c; k++)
+                            activity[k * columns + col] |= (byte)(((last >> k) & 1) != 0 ? 2 : 1);
+                }
             }
             catch (ObjectDisposedException)
+            {
+                return;
+            }
+            catch (ArgumentOutOfRangeException)
             {
                 return;
             }
@@ -208,8 +228,8 @@ namespace LogicAnalyzer.Controls
             double axisTop = bounds.Height - AxisHeight;
             context.FillRectangle(GraphicObjectsCache.GetBrush(Color.FromRgb(24, 24, 24)), new Rect(0, axisTop, bounds.Width, AxisHeight));
 
-            double windowTime = (double)windowSamples / st.Frequency;
-            double startTime = (double)start / st.Frequency;
+            double windowTime = windowSamples / rate;
+            double startTime = start / rate;
             double tick = NiceStep(windowTime / 8);
             var tickPen = GraphicObjectsCache.GetPen(Color.FromArgb(80, 200, 200, 200), 1);
 

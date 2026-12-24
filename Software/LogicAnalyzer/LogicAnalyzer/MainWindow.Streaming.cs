@@ -26,14 +26,16 @@ namespace LogicAnalyzer
             Environment.GetCommandLineArgs().Contains("--stream-emulator");
 
         StreamInfo? streamInfo;
-        StreamCaptureStore? streamStore;      //running stream
-        StreamCaptureStore? lastStreamStore;  //finished stream kept for loading/saving
+        IStreamCaptureStore? streamStore;      //running stream
+        IStreamCaptureStore? lastStreamStore;  //finished stream kept for loading/saving
         DispatcherTimer? streamTimer;
         readonly Stopwatch streamWatch = new Stopwatch();
         long streamLastSamples;
         double streamLastTime;
         double streamLastStatsTime = -1;
+        long streamLastRecords;
         bool streamStopping;
+        bool streamRateShown;
 
         /// <summary>Raised on the UI thread after a stream finished and the UI was restored (used by tests).</summary>
         public event EventHandler? StreamFinished;
@@ -41,7 +43,7 @@ namespace LogicAnalyzer
         bool IsStreamRunning => streamStore != null;
 
         /// <summary>The running or last finished stream (used by tests).</summary>
-        public StreamCaptureStore? CurrentStreamStore => streamStore ?? lastStreamStore;
+        public IStreamCaptureStore? CurrentStreamStore => streamStore ?? lastStreamStore;
 
         /// <summary>If false, the result dialog is not shown when a stream ends (automation/tests).</summary>
         public bool ShowStreamResultDialog { get; set; } = true;
@@ -78,7 +80,8 @@ namespace LogicAnalyzer
             bool supported = streamInfo?.Supported == true && driver == drv;
             btnStream.IsEnabled = supported;
             ToolTip.SetTip(btnStream, supported
-                ? $"Continuous streaming: up to {streamInfo!.MaxBytesPerSecond / 1e6:0.00} MB/s, {streamInfo.MaxFrequency:n0} Hz"
+                ? $"Continuous streaming: up to {streamInfo!.MaxBytesPerSecond / 1e6:0.00} MB/s, {streamInfo.MaxFrequency:n0} Hz" +
+                  (streamInfo.RleSupported ? $"; change-only (RLE) up to {streamInfo.RleMaxFrequency:n0} Hz, ≈{streamInfo.MaxRecordsPerSecond:n0} edges/s" : "")
                 : "This device/firmware does not support streaming (USB connection and streaming firmware required)");
         }
 
@@ -118,11 +121,11 @@ namespace LogicAnalyzer
             if (IsStreamRunning)
                 return StreamError.Busy;
 
-            StreamCaptureStore store;
+            IStreamCaptureStore store;
 
             try
             {
-                store = new StreamCaptureStore(settings);
+                store = StreamStoreFactory.Create(settings);
             }
             catch (Exception ex)
             {
@@ -174,6 +177,7 @@ namespace LogicAnalyzer
 
         void EnterStreamingUI(StreamSession settings)
         {
+            streamSettings = settings;
             grdContent.IsVisible = false;
             grdMarker.IsVisible = false;
             scrSamplePos.IsVisible = false;
@@ -183,8 +187,7 @@ namespace LogicAnalyzer
 
             lblStreamState.Text = "● Streaming";
             lblStreamState.Foreground = Avalonia.Media.Brushes.LimeGreen;
-            lblStreamSettings.Text = $"Channels {settings.FirstChannel + 1}-{settings.FirstChannel + settings.ChannelCount} @ {settings.Frequency:n0} Hz" +
-                $" ({StreamInfo.GetBandwidth(settings.Frequency, settings.ChannelCount) / 1e6:0.000} MB/s){(settings.TestPattern ? ", test pattern" : "")}";
+            lblStreamSettings.Text = StreamSettingsText(settings, null);
             lblStreamElapsed.Text = "0.0 s";
             lblStreamSamples.Text = "0 samples";
             lblStreamRate.Text = "";
@@ -203,11 +206,29 @@ namespace LogicAnalyzer
             mnuNew.IsEnabled = false;
 
             streamWatch.Restart();
+            streamRateShown = false;
+            streamLastRecords = 0;
             streamLastSamples = 0;
             streamLastTime = 0;
             streamLastStatsTime = -1;
             streamTimer?.Start();
         }
+
+        static string StreamSettingsText(StreamSession settings, StreamRate? rate)
+        {
+            string channels = settings.Source == StreamSource.Sparse || settings.Source == StreamSource.Dense
+                ? $"{settings.Source.ToString().ToLowerInvariant()} test pattern (GPIO0)"
+                : $"Channels {settings.FirstChannel + 1}-{settings.FirstChannel + settings.ChannelCount}" + (settings.Source == StreamSource.Counter ? ", counter test" : "");
+            string freq = rate is StreamRate r
+                ? $"{r.Hz:n0} Hz ({r.SysClockHz / 1e6:0.###} MHz / {r.CyclesPerSample})"
+                : $"{settings.Frequency:n0} Hz requested";
+            string mode = settings.Mode == StreamMode.Rle
+                ? "change-only (RLE)"
+                : $"raw {StreamInfo.GetBandwidth(rate?.Hz is double hz ? (int)Math.Round(hz) : settings.Frequency, settings.ChannelCount) / 1e6:0.000} MB/s";
+            return $"{channels} @ {freq}, {mode}";
+        }
+
+        StreamSession? streamSettings;
 
         void StreamTimer_Tick(object? sender, EventArgs e)
         {
@@ -224,22 +245,51 @@ namespace LogicAnalyzer
             UpdateStreamStats(store, t);
         }
 
-        void UpdateStreamStats(StreamCaptureStore store, double t)
+        void UpdateStreamStats(IStreamCaptureStore store, double t)
         {
-            long n = store.SampleCount;
+            //The exact rate arrives with the first packet
+            if (!streamRateShown && store.Rate != null && streamSettings != null)
+            {
+                streamRateShown = true;
+                lblStreamSettings.Text = StreamSettingsText(streamSettings, store.Rate);
+            }
+
+            bool rle = store.Mode == StreamMode.Rle;
+            long n = rle ? store.GetLiveSampleCount() : store.SampleCount;
             lblStreamElapsed.Text = FormatDuration(t);
-            lblStreamSamples.Text = $"{n:n0} samples ({FormatDuration((double)n / store.Frequency)} of signal, {store.ByteCount / 1048576.0:0.0} MiB)";
+            lblStreamSamples.Text = rle
+                ? $"{n:n0} samples ({FormatDuration(n / store.SampleRate)} of signal), {store.RecordCount:n0} records, {store.ByteCount / 1048576.0:0.00} MiB"
+                : $"{n:n0} samples ({FormatDuration(n / store.SampleRate)} of signal, {store.ByteCount / 1048576.0:0.0} MiB)";
 
             if (t - streamLastTime >= 1.0)
             {
-                double rate = (n - streamLastSamples) / (t - streamLastTime);
+                double dt = t - streamLastTime;
+                double rate = (n - streamLastSamples) / dt;
+                long recs = store.RecordCount;
+                double recRate = (recs - streamLastRecords) / dt;
                 streamLastSamples = n;
+                streamLastRecords = recs;
                 streamLastTime = t;
-                lblStreamRate.Text = $"{rate / 1e6:0.000} MS/s";
 
-                //The device sends data continuously: if we fall clearly behind the requested rate, warn early
-                if (t > 3 && rate < store.Frequency * 0.9 && !streamStopping)
-                    ShowStreamBanner($"Receiving {rate / 1e6:0.000} MS/s, below the requested {store.Frequency / 1e6:0.000} MS/s: the device may overflow.", false);
+                if (rle)
+                {
+                    double raw = n * (double)store.ChannelCount / 8;
+                    double ratio = raw / Math.Max(4, store.ByteCount);
+                    lblStreamRate.Text = $"{recRate:n0} records/s, {(ratio >= 100 ? ratio.ToString("n0") : ratio.ToString("0.0"))}:1";
+
+                    //Sustained edge rate close to the link limit: warn before the device overflows
+                    int maxRec = streamInfo?.MaxRecordsPerSecond ?? 0;
+                    if (maxRec > 0 && recRate > maxRec * 0.9 && !streamStopping)
+                        ShowStreamBanner($"{recRate:n0} edges/s, close to the sustainable ≈{maxRec:n0}/s: the device may overflow.", false);
+                }
+                else
+                {
+                    lblStreamRate.Text = $"{rate / 1e6:0.000} MS/s";
+
+                    //The device sends data continuously: if we fall clearly behind the requested rate, warn early
+                    if (t > 3 && rate < store.SampleRate * 0.9 && !streamStopping)
+                        ShowStreamBanner($"Receiving {rate / 1e6:0.000} MS/s, below the requested {store.SampleRate / 1e6:0.000} MS/s: the device may overflow.", false);
+                }
             }
         }
 
@@ -262,14 +312,14 @@ namespace LogicAnalyzer
         //Driver thread
         private void StreamStore_Completed(object? sender, EventArgs e)
         {
-            var store = sender as StreamCaptureStore;
+            var store = sender as IStreamCaptureStore;
             if (store == null)
                 return;
 
             Dispatcher.UIThread.Post(() => OnStreamCompleted(store));
         }
 
-        async void OnStreamCompleted(StreamCaptureStore store)
+        async void OnStreamCompleted(IStreamCaptureStore store)
         {
             if (store != streamStore)
                 return;
@@ -288,7 +338,7 @@ namespace LogicAnalyzer
             lblStreamState.Foreground = clean ? Avalonia.Media.Brushes.LightGray : Avalonia.Media.Brushes.OrangeRed;
 
             if (!clean)
-                ShowStreamBanner($"{store.EndReason.Describe()}{(store.EndError != null ? " - " + store.EndError : "")}. " +
+                ShowStreamBanner($"{DescribeEnd(store)}{(store.EndError != null ? " - " + store.EndError : "")}. " +
                     $"The {store.SampleCount:n0} samples received before are valid and contiguous.", store.EndReason != StreamEndReason.Overflow);
 
             btnStream.Content = "Stream";
@@ -311,7 +361,15 @@ namespace LogicAnalyzer
             StreamFinished?.Invoke(this, EventArgs.Empty);
         }
 
-        async Task ShowStreamResult(StreamCaptureStore store)
+        /// <summary>End reason text; an RLE overflow means too many edges, not a too high rate.</summary>
+        public static string DescribeEnd(IStreamCaptureStore store)
+        {
+            if (store.EndReason == StreamEndReason.Overflow && store.Mode == StreamMode.Rle)
+                return "Device buffer overflow (too many edges for the USB link in change-only mode), stream stopped";
+            return store.EndReason.Describe();
+        }
+
+        async Task ShowStreamResult(IStreamCaptureStore store)
         {
             var dlg = new StreamResultDialog();
             dlg.Initialize(store);
@@ -331,7 +389,7 @@ namespace LogicAnalyzer
         }
 
         /// <summary>Converts a window of a finished stream into a regular capture and shows it in the viewer.</summary>
-        public async Task LoadStreamWindow(StreamCaptureStore store, long start, int count)
+        public async Task LoadStreamWindow(IStreamCaptureStore store, long start, int count)
         {
             CaptureSession newSession;
 
@@ -372,7 +430,7 @@ namespace LogicAnalyzer
             updateSamplesInDisplay(0, Math.Min((int)tkInScreen.Maximum, Math.Max(10, session.TotalSamples / 10)));
 
             LoadInfo();
-            lblTrigger.Text = $"Stream, from {start / (double)store.Frequency:0.000###} s";
+            lblTrigger.Text = $"Stream, from {start / store.SampleRate:0.000###} s";
             lblValue.Text = "-";
         }
 
@@ -393,6 +451,7 @@ namespace LogicAnalyzer
                 StreamError.BadParams => "The device rejected the channel block (check first channel and channel count).",
                 StreamError.BadFrequency => "The device rejected the frequency (too high for the streaming bandwidth).",
                 StreamError.WiFi => "Streaming only works over USB.",
+                StreamError.BadMode => "The device does not support change-only (RLE) mode for these settings.",
                 _ => "The device did not start the stream. Restart the device and try again."
             };
 
