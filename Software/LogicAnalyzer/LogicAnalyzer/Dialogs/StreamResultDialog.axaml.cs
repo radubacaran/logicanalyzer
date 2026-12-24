@@ -118,7 +118,7 @@ namespace LogicAnalyzer.Dialogs
             activity = activityKnown ? FindActivity(Store) : null;
             long defStart = 0;
             if (activity is (long first, long last))
-                defStart = Math.Max(0, first - count / 20);
+                defStart = Math.Max(0, first - Math.Min(count / 20, 1000)); //small lead-in: the viewer only shows a few thousand samples at once
             defStart = Math.Clamp(defStart, 0, Math.Max(0, total - count));
             nudStart.Value = (decimal)(defStart / rate);
 

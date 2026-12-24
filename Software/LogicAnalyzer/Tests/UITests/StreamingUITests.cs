@@ -420,5 +420,25 @@ namespace UITests
             Assert.Contains("(all low)", dlg2.FindControl<TextBlock>("lblWindow")!.Text);
             store.Dispose(); flat.Dispose();
         }
+
+        [AvaloniaFact]
+        public async Task LoadedWindow_ViewOpensAtFirstEdge()
+        {
+            //Idle for 5M samples, then one edge on channel 3: the viewer (max 10k samples on screen) must show the edge
+            var store = new RleCaptureStore(new StreamSession { ChannelCount = 8, Frequency = 2_000_000, Mode = StreamMode.Rle });
+            store.OnRate(new StreamRate(200_000_000, 100));
+            store.OnRuns(new[] { new StreamRun(0, 5_000_001), new StreamRun(4, 3_000_000) }, 0);
+            store.OnCompleted(StreamEndReason.HostStop, store.SampleCount, null);
+
+            var window = new MainWindow { Width = 1280, Height = 800 };
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            await window.LoadStreamWindow(store, 4_000_000, 2_000_000); //edge is 1M samples into the window
+            await Pump(window, 0.3);
+
+            var viewer = Control<SampleViewer>(window, "sampleViewer");
+            Assert.InRange(1_000_000, viewer.FirstSample, viewer.FirstSample + viewer.VisibleSamples - 1);
+            store.Dispose();
+        }
     }
 }

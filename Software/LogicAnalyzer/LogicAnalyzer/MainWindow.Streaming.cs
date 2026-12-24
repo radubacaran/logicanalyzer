@@ -427,11 +427,39 @@ namespace LogicAnalyzer
             btnRepeat.IsEnabled = false;
 
             scrSamplePos.Maximum = session.TotalSamples - 1;
-            updateSamplesInDisplay(0, Math.Min((int)tkInScreen.Maximum, Math.Max(10, session.TotalSamples / 10)));
+
+            //The viewer shows at most tkInScreen.Maximum samples (a few ms at streaming rates), far less than the
+            //window, so open it at the first edge instead of the window start (which is usually idle).
+            int visible = Math.Min((int)tkInScreen.Maximum, Math.Max(10, session.TotalSamples / 10));
+            int firstEdge = FindFirstEdge(session);
+            int viewStart = firstEdge < 0 ? 0 : Math.Clamp(firstEdge - visible / 10, 0, Math.Max(0, session.TotalSamples - visible));
+            updateSamplesInDisplay(viewStart, visible);
 
             LoadInfo();
             lblTrigger.Text = $"Stream, from {start / store.SampleRate:0.000###} s";
             lblValue.Text = "-";
+        }
+
+        /// <summary>First sample index where any channel changes, -1 if the capture is constant.</summary>
+        static int FindFirstEdge(CaptureSession capture)
+        {
+            int best = -1;
+            foreach (var ch in capture.CaptureChannels)
+            {
+                var s = ch.Samples;
+                if (s == null)
+                    continue;
+                int limit = best < 0 ? s.Length : Math.Min(best + 1, s.Length);
+                for (int i = 1; i < limit; i++)
+                {
+                    if (s[i] != s[i - 1])
+                    {
+                        best = i;
+                        break;
+                    }
+                }
+            }
+            return best;
         }
 
         private async void MnuStreamResult_Click(object? sender, RoutedEventArgs e)
